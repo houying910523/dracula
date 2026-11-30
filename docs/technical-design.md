@@ -43,8 +43,11 @@ flowchart LR
   R -->|创建 / 选择 / 查询会话| M[SessionManager]
   R -->|提交 / 审批 / 停止 / 恢复任务| T[TaskRunner]
   T -->|获取会话 / 确保 thread 已载入| M
-  M -->|thread 生命周期| X[CodexAppServer]
+  M -->|thread 操作| X[CodexRpcEngine]
   T -->|turn 操作 / 交互响应| X
+  X -->|当前进程 / epoch| C[CodexAppServer]
+  C -->|启动 / 停止 / 重启| A[Codex app-server]
+  C -->|dispatch 生命周期事件| E
   X <-->|stdio| A[Codex app-server]
   X -->|dispatch 协议控制事件| E
   E -->|有序分发运行事件| T
@@ -67,7 +70,8 @@ flowchart LR
 | `src/message-router.ts` | 由 EventDispatcher 调用，解析命令与入口，调用会话或任务 API；没有独立消费队列 | `prepareInput()`、`routeInput()` |
 | `src/session/session-manager.ts` | 多会话注册与入口绑定、当前会话选择、Codex thread 关联与载入、会话恢复 | `createSession()`、`listSessions()`、`selectSession()`、`getSession()`、`ensureThread()`、`restoreSessions()` |
 | `src/worker/task-runner.ts` | 轮次执行状态机、唯一输入绑定、目录队列、补充、审批/回答、停止、恢复；没有独立事件队列 | `bindInput()`、`submitBoundInput()`、`trySendOperation()`、`approve()`、`deny()`、`answer()`、`stopRun()`、`continueRun()`、`onCodexEvent()`、`schedule()`、`recoverRuns()` |
-| `src/codex/codex-app-server.ts` | app-server 子进程生命周期、握手、epoch、重启、协议通道及类型化方法；内部维护 RPC 客户端 | `start()`、`stop()`、`startThread()`、`resumeThread()`、`startTurn()`、`steerTurn()`、`interruptTurn()`、`readThread()`、`respond()` |
+| `src/codex/codex-app-server.ts` | app-server 子进程生命周期、epoch、重启与进程组清理；不提供 RPC 控制方法 | `start()`、`stop()` |
+| `src/codex/codex-rpc-engine.ts` | stdio 协议、握手、RPC 请求/响应与类型化控制方法；依赖 CodexAppServer 和 EventDispatcher | `startThread()`、`resumeThread()`、`startTurn()`、`steerTurn()`、`interruptTurn()`、`readThread()`、`respond()` |
 | `src/event-dispatcher.ts` | 控制事件统一入序与单消费者分发；提交后的类型化观察通知；不实现业务策略 | `dispatch()`、`handle()`、`on()`、`emit()`、`start()`、`stop()`、`dispose()` |
 | `src/lark/lark-card-renderer.ts` | 无状态的纯渲染模块：将传入快照转换成展示视图和卡片 JSON，完成布局、转义与内容分片 | `buildRunView(snapshot)`、`renderRun(view)`、`renderReply(view)` |
 
@@ -105,16 +109,16 @@ LarkCardRenderer 只完成“展示数据 -> 飞书卡片 JSON”的转换，以
 
 Renderer 抛出的格式化、布局或分片异常由该 worker 捕获并保存 render_error；业务状态已在之前的事务中提交。这样纯渲染边界与之前的渲染失败隔离规则一致。
 
-### 2.4 CodexAppServer：生命周期与协议门面
+### 2.4 CodexAppServer 与 CodexRpcEngine：生命周期与 RPC 分离
 
-生命周期状态为 `stopped -> starting -> ready -> stopping -> stopped`，异常时经过 `backoff` 再启动。`start()` 在握手完成后 resolve，重复调用共享同一启动过程；`stop()` 幂等，取消重启定时器，完成子进程组清理后 resolve。ready 之外的业务调用明确失败，不在封装内偷偷排队或重试执行请求。
+CodexAppServer 只管理 app-server 生命周期：状态为 `stopped -> starting -> ready -> stopping -> stopped`，异常时经过 `backoff` 再启动。`start()` 在 CodexRpcEngine 完成握手后 resolve，重复调用共享同一启动过程；`stop()` 幂等，取消重启定时器，完成子进程组清理后 resolve。它不提供 thread、turn 或交互响应方法。
 
-封装内部的 RPC 客户端负责分帧、stdin 写入队列、request ID、pending promise 和超时。业务模块调用类型化方法，不直接接触 ChildProcess、管道或任意 method 字符串。该内部客户端与生命周期逻辑先放在同一文件，不为单一传输方式增加插件接口。
+CodexRpcEngine 负责握手、分帧、stdin 写入队列、request ID、pending promise 和超时，并提供类型化控制方法。SessionManager 和 TaskRunner 依赖 CodexRpcEngine，不直接接触 CodexAppServer、ChildProcess、管道或任意 method 字符串。ready 之外的业务调用明确失败，不偷偷排队或重试执行请求。两个组件的进程通道接线由入口装配；当前代码仅声明职责和方法，传输实现留待后续完成，不增加传输插件接口。
 
-- stdout 解析出完整关键通知、反向请求或 RPC 响应时，立即经 EventDispatcher 追加序号；不得等 promise 回调运行后才排序。RPC promise 可供调用者观察，但其回调不能写业务状态，领域处理只走已入序的事件。
+- CodexRpcEngine 从 stdout 解析出完整关键通知、反向请求或 RPC 响应时，立即经 EventDispatcher 追加序号；不得等 promise 回调运行后才排序。RPC promise 可供调用者观察，但其回调不能写业务状态，领域处理只走已入序的事件。
 - thread 关联结果由统一消费者交给 SessionManager，turn/交互结果交给 TaskRunner；均携带 serverEpoch。反向审批由 TaskRunner 保存决定后回应，执行类出站帧遵守 §5.5 的发送前检查。
-- 进程退出时使该 epoch 的 pending 调用失败，先发布 unavailable，再清理残留进程；确认清理后发布 exited。清理未确认时不启动替代进程，避免两个执行实例重叠。
-- 封装只负责恢复进程可用性；由 TaskRunner 将任务标记为待确认，SessionManager 失效 thread 载入缓存，绝不在进程重启后自动重发任务。
+- 进程退出时 CodexRpcEngine 使该 epoch 的 pending 调用失败；CodexAppServer 先发布 unavailable，再清理残留进程，确认清理后发布 exited。清理未确认时不启动替代进程，避免两个执行实例重叠。
+- CodexAppServer 只负责恢复进程可用性；由 TaskRunner 将任务标记为待确认，SessionManager 失效 thread 载入缓存，CodexRpcEngine 绝不在进程重启后自动重发任务。
 
 ### 2.5 EventDispatcher：控制分发与观察通知
 
@@ -183,7 +187,7 @@ type RunView = {
 };
 ```
 
-跨模块只传必要值，不把飞书 SDK Client 或完整 Codex 原始通知传给渲染函数。`codex-app-server.ts` 对外输出项目需要的事件联合类型；未知通知记录 method，不记录原始正文。
+跨模块只传必要值，不把飞书 SDK Client 或完整 Codex 原始通知传给渲染函数。`src/codex/types.ts` 定义项目需要的事件联合类型，由 CodexAppServer 发布生命周期事件、CodexRpcEngine 发布协议事件；未知通知记录 method，不记录原始正文。
 
 业务处理器以 EventDispatcher 的顺序执行短状态转换，不等待整轮任务或 RPC 响应；只有入口元数据准备允许 §2.6 的有界等待。网络操作在事务提交后启动，完成后重新入序。这样审批和 `/stop` 不会排在模型长任务之后。
 
@@ -221,21 +225,21 @@ EventDispatcher 调用 MessageRouter 解析输入：`/new`、`/sessions`、`/use
 
 `/status` 与主卡片都调用同一个 `buildRunView()` 和 `renderRun()`。按 spec 返回一次独立快照，使用 `command_reply` 投递记录；后续进展仍更新主卡片。两者没有独立状态或查询逻辑。其他查询命令也使用一次性展示卡片。
 
-## 4. CodexAppServer 适配实现
+## 4. Codex 生命周期与 RPC 适配实现
 
 ### 4.1 子进程与协议
 
 由 CodexAppServer 通过 `spawn(codexPath, ['app-server', '--stdio'], { shell: false, stdio: ['pipe','pipe','pipe'], detached: true })` 启动 Linux 子进程组；保持引用，不调用 `unref()`。继承现有 Codex 配置与认证，不传覆盖沙箱、审批或模型的参数。
 
-stdout 以 UTF-8 流解码并按换行分帧；stderr 进入限量诊断日志。stdin 使用单个写入队列并处理背压。禁止把 stderr 合并进协议流。
+CodexRpcEngine 将 stdout 以 UTF-8 流解码并按换行分帧，stdin 使用单个写入队列并处理背压；CodexAppServer 将 stderr 写入限量诊断日志。禁止把 stderr 合并进协议流。
 
 本机协议使用 `{id, method, params}`、`{id, result}`、`{id, error}` 和 `{method, params}`；不擅自添加 schema 中不存在的必填 `jsonrpc` 字段。请求 ID 的数字与字符串类型必须保留，不能用字符串化值混淆两者。
 
 初始化顺序：
 
-1. 为该次子进程生成 `server_epoch = randomUUID()`。
-2. 发送 `initialize`，`clientInfo={name:'dracula',version:'0.1.0'}`，`capabilities.experimentalApi=true`、`requiredHumanApproval=true`。
-3. 收到成功响应后发送 `initialized` notification，再允许业务 RPC。
+1. CodexAppServer 为该次子进程生成 `server_epoch = randomUUID()`。
+2. CodexRpcEngine 发送 `initialize`，`clientInfo={name:'dracula',version:'0.1.0'}`，`capabilities.experimentalApi=true`、`requiredHumanApproval=true`。
+3. CodexRpcEngine 收到成功响应后发送 `initialized` notification，CodexAppServer 进入 ready，再允许业务 RPC。
 4. 保留原始协议定义，生成 TypeScript 类型；只适配所需方法，不手写一套“类似”的 wire schema。
 
 `requiredHumanApproval` 只声明能够承接 humanCommand 审批，不改变现有审批策略。请求响应超时默认 30 秒；任务本身不设 30 秒超时。握手失败不接收可执行任务；stdout EOF 表示进程通道失效，不做 stdio 重连。
@@ -353,7 +357,7 @@ sequenceDiagram
   participant R as MessageRouter
   participant M as SessionManager
   participant T as TaskRunner
-  participant X as CodexAppServer
+  participant X as CodexRpcEngine
   participant P as LarkCardRenderer
   F->>L: message event
   L->>E: dispatch(input.received)
@@ -408,7 +412,7 @@ TaskRunner 的调度循环取 `queue_seq` 最小者，事务尝试把 queued 改
 
 ```mermaid
 sequenceDiagram
-  participant X as CodexAppServer
+  participant X as CodexRpcEngine
   participant E as EventDispatcher
   participant C as TaskRunner
   participant D as SQLite
@@ -666,7 +670,7 @@ Pino 日志固定带 `endpointId/sessionId/runId/messageId/operationId/serverEpo
 | 阶段 | 交付物 | 验证出口 |
 | --- | --- | --- |
 | 1 | 配置、SQLite migration、Store、EventDispatcher | 统一顺序、不可变绑定、订阅释放；业务事务无渲染和外部 I/O |
-| 2 | CodexAppServer 生命周期封装、内部 stdio 客户端、生成类型 | 幂等启动/停止、双向 RPC、握手、反向审批、超时、EOF 与重启 epoch |
+| 2 | CodexAppServer 生命周期、CodexRpcEngine 的 stdio 协议与控制方法、生成类型 | 幂等启动/停止、双向 RPC、握手、反向审批、超时、EOF 与重启 epoch |
 | 3 | SessionManager 多会话管理、飞书入口归一化、inbox 与 MessageRouter | 私聊切换限制、多人话题、会话关联恢复、重复消息与 root/thread 解析 |
 | 4 | TaskRunner 的轮次状态、目录调度、steer、审批 CAS、stop/continue | 同目录互斥、跨目录并发、执行结束竞争、异常恢复 |
 | 5 | 纯函数 LarkCardRenderer、LarkTransport 内部持久投递 worker | 纯渲染无 I/O、渲染失败隔离、快照版本 CAS、节流与 API 重试 |
@@ -695,7 +699,7 @@ Pino 日志固定带 `endpointId/sessionId/runId/messageId/operationId/serverEpo
 - **事务协作**：业务事实与原始展示快照同事务，事务内没有 LarkCardRenderer 调用；失败时不发布通知或执行 RPC，重复消息不重复创建会话或任务。
 - **EventDispatcher 观察通知**：类型化载荷、发布顺序、嵌套事件不重入业务事务、监听器异常可见、重启不重复订阅、dispose 后不回调；丢失 inbox/投递唤醒后扫描仍能处理持久化记录。
 - **CodexAppServer 生命周期**：并发 start 只生成一个子进程，重复 stop 安全，启动失败不 ready，异常退出清理后才重启，停止后不再触发退避重启，旧 epoch 调用与事件失效。
-- **协议客户端**：任意 chunk 边界的 JSON 行、中文字符拆包、通知先于响应、数字/字符串 request ID、背压、stderr 杂音、反向请求 pending、超时后迟到响应、旧 epoch 回调。
+- **CodexRpcEngine**：任意 chunk 边界的 JSON 行、中文字符拆包、通知先于响应、数字/字符串 request ID、背压、stderr 杂音、反向请求 pending、超时后迟到响应、旧 epoch 回调；业务模块只通过该组件执行 RPC 控制。
 - **LarkCardRenderer**：无 Store/SDK/EventDispatcher 依赖；相同输入输出一致、不修改入参；布局、转义和超长正文分片正确，审批范围不被摘要截断。
 - **LarkTransport 投递 worker**：用可控时钟输入 100 个 delta，仅合并更新；Renderer 异常仅记录展示错误，不回滚业务事实；快照/渲染/发送版本分别校验，限流和重试不重跑任务。
 - **故障注入**：分别在 inbox commit 后、operation sending 后、审批 responding 后、飞书发送成功未落库前终止进程，验证不会自动重复执行。

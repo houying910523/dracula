@@ -1,18 +1,9 @@
-import type { CodexAppServer } from '../codex/codex-app-server';
+import type { CodexRpcEngine } from '../codex/codex-rpc-engine';
 import type { ThreadReference } from '../codex/types';
 import type { Project } from '../config';
 import type { ControlResult } from '../event-dispatcher';
 import type { Endpoint, Store, Transaction } from '../store/store';
-
-export type Session = {
-  id: number;
-  endpointId: number;
-  codexThreadId: string | null;
-  projectName: string;
-  cwd: string;
-  state: 'ready' | 'unavailable';
-  createdAt: number;
-};
+import type { Session } from './types';
 
 export type SessionRuntime = {
   sessionId: number;
@@ -23,7 +14,7 @@ export type SessionRuntime = {
 export class SessionManager {
   constructor(
     private readonly store: Store,
-    private readonly codex: CodexAppServer,
+    private readonly codex: CodexRpcEngine,
   ) {}
 
   createSession(

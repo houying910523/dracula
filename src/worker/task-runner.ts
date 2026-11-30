@@ -1,4 +1,4 @@
-import type { CodexAppServer } from '../codex/codex-app-server';
+import type { CodexRpcEngine } from '../codex/codex-rpc-engine';
 import type { CodexEvent } from '../codex/types';
 import type { ControlResult } from '../event-dispatcher';
 import type { PreparedInput } from '../message-router';
@@ -29,7 +29,7 @@ export class TaskRunner {
   constructor(
     private readonly store: Store,
     private readonly sessions: SessionManager,
-    private readonly codex: CodexAppServer,
+    private readonly codex: CodexRpcEngine,
   ) {}
 
   bindInput(tx: Transaction, endpoint: Endpoint, input: PreparedInput): BoundInput {
