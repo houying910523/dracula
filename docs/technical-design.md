@@ -11,6 +11,7 @@
 | 项目 | 选择 | 原因及约束 |
 | --- | --- | --- |
 | 运行时 | Node.js 24.18.x、TypeScript、ESM | 当前环境已安装；使用原生子进程、流、SQLite 和测试工具 |
+| 构建 | TypeScript 类型检查 + esbuild 打包 | 源码相对导入不写后缀，使用 Bundler 模块解析；输出 `dist/index.js`，第三方包保持外部依赖 |
 | 服务形态 | 一个 Node 进程，一个受管 Codex app-server 子进程 | 同一执行实例承载多个 thread；不按会话启动进程 |
 | 飞书接入 | `@larksuiteoapi/node-sdk` 的 `WSClient`、`EventDispatcher`、`Client` | SDK 分发器在项目内命名为 `LarkEventDispatcher`，与业务事件总线区分 |
 | Codex 通信 | stdio、按行 JSON 消息、双向请求 | 与子进程生命周期绑定，无需监听端口或 WebSocket 认证 |
@@ -61,14 +62,14 @@ flowchart LR
 | --- | --- | --- |
 | `src/index.ts` | 配置校验、实例装配、订阅注册与清理、启动和退出；不放业务分支 | `main()` |
 | `src/config.ts` | Zod 配置校验、`realpath`、目录可用性检查 | `loadConfig()` |
-| `src/store.ts` | SQL、短事务、迁移、控制事件持久化与条件更新；不执行网络 I/O | `transaction(fn)`、`appendInput()`、`appendEvent()`、按业务用途的查询/写入函数 |
-| `src/lark.ts` | SDK 生命周期、消息接入与话题解析；内部投递 worker 负责展示记录、版本合并、发送/更新、限流和重试 | `start()`、`stop()`、`send()`、`patch()`、`resolveTopic()`、`flushDue()` |
+| `src/store/store.ts` | SQL、短事务、迁移、控制事件持久化与条件更新；不执行网络 I/O | `transaction(fn)`、`appendInput()`、`appendEvent()`、按业务用途的查询/写入函数 |
+| `src/lark/lark.ts` | SDK 生命周期、消息接入与话题解析；内部投递 worker 负责展示记录、版本合并、发送/更新、限流和重试 | `start()`、`stop()`、`send()`、`patch()`、`resolveTopic()`、`flushDue()` |
 | `src/message-router.ts` | 由 EventDispatcher 调用，解析命令与入口，调用会话或任务 API；没有独立消费队列 | `prepareInput()`、`routeInput()` |
-| `src/session-manager.ts` | 多会话注册与入口绑定、当前会话选择、Codex thread 关联与载入、会话恢复 | `createSession()`、`listSessions()`、`selectSession()`、`getSession()`、`ensureThread()`、`restoreSessions()` |
-| `src/task-runner.ts` | 轮次执行状态机、唯一输入绑定、目录队列、补充、审批/回答、停止、恢复；没有独立事件队列 | `bindInput()`、`submitBoundInput()`、`trySendOperation()`、`approve()`、`deny()`、`answer()`、`stopRun()`、`continueRun()`、`onCodexEvent()`、`schedule()`、`recoverRuns()` |
-| `src/codex-app-server.ts` | app-server 子进程生命周期、握手、epoch、重启、协议通道及类型化方法；内部维护 RPC 客户端 | `start()`、`stop()`、`startThread()`、`resumeThread()`、`startTurn()`、`steerTurn()`、`interruptTurn()`、`readThread()`、`respond()` |
+| `src/session/session-manager.ts` | 多会话注册与入口绑定、当前会话选择、Codex thread 关联与载入、会话恢复 | `createSession()`、`listSessions()`、`selectSession()`、`getSession()`、`ensureThread()`、`restoreSessions()` |
+| `src/worker/task-runner.ts` | 轮次执行状态机、唯一输入绑定、目录队列、补充、审批/回答、停止、恢复；没有独立事件队列 | `bindInput()`、`submitBoundInput()`、`trySendOperation()`、`approve()`、`deny()`、`answer()`、`stopRun()`、`continueRun()`、`onCodexEvent()`、`schedule()`、`recoverRuns()` |
+| `src/codex/codex-app-server.ts` | app-server 子进程生命周期、握手、epoch、重启、协议通道及类型化方法；内部维护 RPC 客户端 | `start()`、`stop()`、`startThread()`、`resumeThread()`、`startTurn()`、`steerTurn()`、`interruptTurn()`、`readThread()`、`respond()` |
 | `src/event-dispatcher.ts` | 控制事件统一入序与单消费者分发；提交后的类型化观察通知；不实现业务策略 | `dispatch()`、`handle()`、`on()`、`emit()`、`start()`、`stop()`、`dispose()` |
-| `src/lark-card-renderer.ts` | 无状态的纯渲染模块：将传入快照转换成展示视图和卡片 JSON，完成布局、转义与内容分片 | `buildRunView(snapshot)`、`renderRun(view)`、`renderReply(view)` |
+| `src/lark/lark-card-renderer.ts` | 无状态的纯渲染模块：将传入快照转换成展示视图和卡片 JSON，完成布局、转义与内容分片 | `buildRunView(snapshot)`、`renderRun(view)`、`renderReply(view)` |
 
 不再保留职责混合的 Coordinator。SessionManager 写会话与入口绑定，TaskRunner 写运行、操作和交互记录；上述写入仅由 EventDispatcher 的单消费者调用。业务事务通过 Store 写展示快照/版本；LarkTransport 的投递 worker 写提交后的渲染与网络投递结果，LarkCardRenderer 不访问 Store。各模块通过构造参数接收依赖，不使用全局单例或从事件总线反查服务。
 

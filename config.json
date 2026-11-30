@@ -1,0 +1,8 @@
+{
+  "ownerOpenId": "ou_owner",
+  "botOpenId": "ou_bot",
+  "defaultWorkspace": "/absolute/path/assistant",
+  "projects": {
+    "dracula": "/absolute/path/dracula"
+  }
+}
