@@ -289,10 +289,7 @@ class CodexEndpoint {
 export class CodexRpcEngine {
   private readonly codexEndpoint: CodexEndpoint;
 
-  constructor(
-    private readonly endpoint: () => string,
-    private readonly dispatcher: EventDispatcher,
-  ) {
+  constructor(private readonly endpoint: () => string) {
     this.codexEndpoint = new CodexEndpoint(this.endpoint, this.onMessage);
   }
 

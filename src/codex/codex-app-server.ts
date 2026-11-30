@@ -2,10 +2,7 @@ import type { Config } from '../config';
 import type { EventDispatcher } from '../event-dispatcher';
 
 export class CodexAppServer {
-  constructor(
-    private readonly config: Config,
-    private readonly dispatcher: EventDispatcher,
-  ) {}
+  constructor(private readonly config: Config) {}
 
   async start(): Promise<void> {
     throw new Error('CodexAppServer.start is not implemented');
@@ -15,7 +12,7 @@ export class CodexAppServer {
     throw new Error('CodexAppServer.stop is not implemented');
   }
 
-  async endpoint(): Promise<string> {
+  endpoint(): string {
     throw new Error('CodexAppServer.endpoint is not implemented');
   }
 }

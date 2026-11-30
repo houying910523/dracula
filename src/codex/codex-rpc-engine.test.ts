@@ -25,7 +25,7 @@ async function within<T>(promise: Promise<T>, milliseconds = 1000): Promise<T> {
 }
 
 function client(t: TestContext, url: string) {
-  const engine = new CodexRpcEngine(() => url, {} as EventDispatcher);
+  const engine = new CodexRpcEngine(() => url);
   const endpoint = engine['codexEndpoint'];
   endpoint['logger'].level = 'silent';
   t.after(() => endpoint.disconnect());
