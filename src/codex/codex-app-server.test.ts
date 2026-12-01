@@ -1,0 +1,219 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createConnection } from 'node:net';
+import type { Config } from '../config';
+import { CodexAppServer } from './codex-app-server';
+
+async function fixture(t: TestContext, mode = 'normal', transport?: Config['codexTransport']) {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-app-server-'));
+  const bin = join(dir, 'codex');
+  const record = join(dir, 'started.json');
+  await writeFile(
+    bin,
+    `#!${process.execPath}
+const fs = require('node:fs');
+const net = require('node:net');
+const mode = ${JSON.stringify(mode)};
+const url = process.argv[4];
+fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }));
+if (mode === 'exit') { process.stderr.write('fixture startup failed'); process.exit(7); }
+if (mode === 'ignore-term') process.on('SIGTERM', () => {});
+if (url === 'stdio://') {
+  if (mode === 'descendant') {
+    const child = require('node:child_process').spawn(process.execPath, ['-e',
+      "process.on('SIGTERM', () => {}); process.stdout.write('ready'); setInterval(() => {}, 1000);"
+    ], { stdio: ['ignore', 'pipe', 'inherit'] });
+    child.stdout.once('data', () => process.stdout.write(JSON.stringify({ descendantPid: child.pid }) + '\\n'));
+  } else {
+    process.stdout.write('ready\\n');
+  }
+  process.stdin.on('data', data => {
+    if (data.toString() === 'exit') process.exit(9);
+    process.stdout.write(data);
+  });
+} else if (mode === 'hang') {
+  setInterval(() => {}, 1000);
+} else {
+  const address = new URL(url);
+  const listener = net.createServer(socket => socket.end());
+  setTimeout(() => listener.listen(Number(address.port), address.hostname, () => {
+    const port = String(listener.address().port);
+    process.stderr.write('  listening on: ws://127.0.0.1:' + port.slice(0, 2));
+    setTimeout(() => process.stderr.write(port.slice(2) + '\\n'), 10);
+  }), 100);
+}
+`,
+    { mode: 0o755 },
+  );
+  const config: Config = {
+    ownerOpenId: '',
+    botOpenId: '',
+    defaultWorkspace: dir,
+    projects: {},
+    larkAppId: '',
+    larkAppSecret: '',
+    codexBin: bin,
+    codexTransport: transport,
+  };
+  const server = new CodexAppServer(config);
+  t.after(async () => {
+    await server.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return { server, config, record };
+}
+
+async function started(record: string): Promise<{ pid: number; args: string[] }> {
+  return JSON.parse(await readFile(record, 'utf8')) as { pid: number; args: string[] };
+}
+
+function assertExited(pid: number): void {
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+}
+
+async function eventually(check: () => void | Promise<void>): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (true) {
+    try {
+      await check();
+      return;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await delay(10);
+    }
+  }
+}
+
+void test('stdio supports sequential start/stop and rejects overlapping lifecycle calls', async (t) => {
+  const { server, record } = await fixture(t);
+  assert.throws(() => server.endpoint(), /not ready/i);
+  const first = server.start();
+  await Promise.all([
+    first,
+    assert.rejects(server.start(), /in progress/i),
+    assert.rejects(server.stop(), /in progress/i),
+  ]);
+  const endpoint = server.endpoint();
+  assert.equal(endpoint.kind, 'stdio');
+  assert.ok(endpoint.serverEpoch);
+  if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+  const [ready] = await once(endpoint.stdout, 'data');
+  assert.equal(String(ready), 'ready\n');
+  const { pid, args } = await started(record);
+  assert.deepEqual(args, ['app-server', '--listen', 'stdio://']);
+  const reply = once(endpoint.stdout, 'data');
+  endpoint.stdin.write('hello\n');
+  assert.equal(String((await reply)[0]), 'hello\n');
+  await server.start();
+  assert.equal(server.endpoint(), endpoint);
+  const stopping = server.stop();
+  await assert.rejects(server.start(), /in progress/i);
+  assert.throws(() => server.endpoint(), /not ready/i);
+  await stopping;
+  assertExited(pid);
+  await server.stop();
+  await server.start();
+  assert.notEqual(server.endpoint().serverEpoch, endpoint.serverEpoch);
+});
+
+void test('websocket start waits for a loopback listener on an allocated port', async (t) => {
+  const { server, record } = await fixture(t, 'normal', 'websocket');
+  await server.start();
+  const endpoint = server.endpoint();
+  assert.equal(endpoint.kind, 'websocket');
+  if (endpoint.kind !== 'websocket') assert.fail('Expected websocket endpoint');
+  const url = new URL(endpoint.url);
+  assert.equal(url.hostname, '127.0.0.1');
+  assert.ok(Number(url.port) > 0);
+  const socket = createConnection({ host: url.hostname, port: Number(url.port) });
+  try {
+    await once(socket, 'connect');
+  } finally {
+    socket.destroy();
+  }
+  const { pid, args } = await started(record);
+  assert.deepEqual(args, ['app-server', '--listen', 'ws://127.0.0.1:0']);
+  await server.stop();
+  assertExited(pid);
+});
+
+void test('spawn failure rejects start and a later start can recover', async (t) => {
+  const { server, config } = await fixture(t);
+  const bin = config.codexBin;
+  config.codexBin += '-missing';
+  await assert.rejects(server.start(), /ENOENT/);
+  assert.throws(() => server.endpoint(), /not ready/i);
+  await server.stop();
+  config.codexBin = bin;
+  await server.start();
+  assert.equal(server.endpoint().kind, 'stdio');
+});
+
+void test('exit before websocket readiness rejects startup and retains diagnostics', async (t) => {
+  const { server, record } = await fixture(t, 'exit', 'websocket');
+  await assert.rejects(server.start(), /fixture startup failed/);
+  assert.throws(() => server.endpoint(), /not ready/i);
+  assertExited((await started(record)).pid);
+});
+
+void test('unexpected exit invalidates the endpoint and permits manual restart', async (t) => {
+  const { server, record } = await fixture(t);
+  await server.start();
+  const endpoint = server.endpoint();
+  if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+  await once(endpoint.stdout, 'data');
+  const { pid } = await started(record);
+  const closed = once(endpoint.stdout, 'close');
+  endpoint.stdin.write('exit');
+  await closed;
+  await eventually(() => {
+    assert.throws(() => server.endpoint(), /not ready/i);
+    assertExited(pid);
+  });
+  await server.start();
+  assert.notEqual(server.endpoint().serverEpoch, endpoint.serverEpoch);
+});
+
+void test(
+  'websocket startup times out and cleans up a process that never listens',
+  { timeout: 13_000 },
+  async (t) => {
+    const { server, record } = await fixture(t, 'hang', 'websocket');
+    await assert.rejects(server.start(), /timeout/i);
+    assert.throws(() => server.endpoint(), /not ready/i);
+    assertExited((await started(record)).pid);
+  },
+);
+
+void test('stop kills a process that ignores SIGTERM', { timeout: 7000 }, async (t) => {
+  const { server, record } = await fixture(t, 'ignore-term');
+  await server.start();
+  const endpoint = server.endpoint();
+  if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+  await once(endpoint.stdout, 'data');
+  const { pid } = await started(record);
+  await server.stop();
+  assertExited(pid);
+});
+
+for (const action of ['stop', 'exit'] as const) {
+  void test(`${action} cleans up descendants that ignore SIGTERM and hold stderr open`, async (t) => {
+    const { server } = await fixture(t, 'descendant');
+    await server.start();
+    const endpoint = server.endpoint();
+    if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+    const [data] = await once(endpoint.stdout, 'data');
+    const { descendantPid } = JSON.parse(String(data)) as { descendantPid: number };
+    if (action === 'stop') await server.stop();
+    else endpoint.stdin.write('exit');
+    await eventually(() => {
+      assertExited(descendantPid);
+      assert.throws(() => server.endpoint(), /not ready/i);
+    });
+  });
+}

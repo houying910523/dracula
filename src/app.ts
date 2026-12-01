@@ -9,7 +9,7 @@ export class App {
     const codexAppServer = new CodexAppServer(this.config);
     await codexAppServer.start();
 
-    const codexRpcEngine = new CodexRpcEngine(codexAppServer.endpoint);
+    const codexRpcEngine = new CodexRpcEngine(() => codexAppServer.endpoint());
     await codexRpcEngine.connect();
   }
 

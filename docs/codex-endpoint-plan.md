@@ -66,7 +66,7 @@ export type Config = {
 };
 ```
 
-默认值为 `stdio`。如果配置为 `websocket`，端口由 `CodexAppServer` 自己选择本机临时端口，不把端口作为用户配置项。
+默认值为 `stdio`。如果配置为 `websocket`，使用 `ws://127.0.0.1:0` 让 Codex 分配本机临时端口，不把端口作为用户配置项。
 
 ## 5. 接口边界
 
@@ -98,7 +98,7 @@ export class CodexAppServer {
 
 约束：
 
-- `start()` 幂等；并发调用共享同一个启动 promise。
+- `start()` / `stop()` 按顺序 await；完成后的重复调用幂等，操作进行时拒绝其他启停调用。
 - `start()` 只表示子进程和传输入口已准备好，不做 RPC initialize。
 - `endpoint()` 只能在 `start()` 成功后调用，否则抛错。
 - `stop()` 幂等；关闭子进程并清理资源。

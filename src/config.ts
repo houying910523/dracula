@@ -6,6 +6,7 @@ export type Config = {
   larkAppId: string;
   larkAppSecret: string;
   codexBin: string;
+  codexTransport?: 'stdio' | 'websocket';
 };
 
 export type Project = {
