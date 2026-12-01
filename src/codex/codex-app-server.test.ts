@@ -40,7 +40,12 @@ if (url === 'stdio://') {
   setInterval(() => {}, 1000);
 } else {
   const address = new URL(url);
-  const listener = net.createServer(socket => socket.end());
+  const listener = net.createServer(socket => socket.on('data', data => {
+    if (data.toString() === 'exit') process.exit(9);
+    if (data.toString() === 'noise') {
+      process.stderr.write('x'.repeat(9000), () => setTimeout(() => socket.end('logged'), 20));
+    }
+  }));
   setTimeout(() => listener.listen(Number(address.port), address.hostname, () => {
     const port = String(listener.address().port);
     process.stderr.write('  listening on: ws://127.0.0.1:' + port.slice(0, 2));
@@ -142,13 +147,57 @@ void test('websocket start waits for a loopback listener on an allocated port', 
   assertExited(pid);
 });
 
+void test('stdio buffers initial output until its consumer attaches', async (t) => {
+  const { server, record } = await fixture(t);
+  await server.start();
+  await eventually(async () => {
+    await started(record);
+  });
+  await delay(100);
+  const endpoint = server.endpoint();
+  if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+  const [data] = await once(endpoint.stdout, 'data', { signal: AbortSignal.timeout(1000) });
+  assert.equal(String(data), 'ready\n');
+});
+
+void test('websocket endpoint survives later stderr and expires when its process exits', async (t) => {
+  const { server, record } = await fixture(t, 'normal', 'websocket');
+  await server.start();
+  const endpoint = server.endpoint();
+  if (endpoint.kind !== 'websocket') assert.fail('Expected websocket endpoint');
+  const url = new URL(endpoint.url);
+  const noisy = createConnection({ host: url.hostname, port: Number(url.port) });
+  try {
+    const logged = once(noisy, 'data');
+    noisy.write('noise');
+    assert.equal(String((await logged)[0]), 'logged');
+    await delay(20);
+    assert.equal(server.endpoint(), endpoint);
+  } finally {
+    noisy.destroy();
+  }
+  const { pid } = await started(record);
+  const exiting = createConnection({ host: url.hostname, port: Number(url.port) });
+  try {
+    await once(exiting, 'connect');
+    exiting.write('exit');
+    await eventually(() => {
+      assertExited(pid);
+      assert.throws(() => server.endpoint(), /not ready/i);
+    });
+  } finally {
+    exiting.destroy();
+  }
+  await server.start();
+  assert.notEqual(server.endpoint().serverEpoch, endpoint.serverEpoch);
+});
+
 void test('spawn failure rejects start and a later start can recover', async (t) => {
   const { server, config } = await fixture(t);
   const bin = config.codexBin;
   config.codexBin += '-missing';
   await assert.rejects(server.start(), /ENOENT/);
   assert.throws(() => server.endpoint(), /not ready/i);
-  await server.stop();
   config.codexBin = bin;
   await server.start();
   assert.equal(server.endpoint().kind, 'stdio');

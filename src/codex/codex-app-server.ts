@@ -8,7 +8,7 @@ abstract class ProcessRunner {
   protected child?: ChildProcessWithoutNullStreams;
   protected closed?: Promise<void>;
   protected readonly logger = pino({ level: 'info' });
-  protected serverEpoch?: string;
+  private endpointConfig?: CodexEndpointConfig;
   protected stderr: Buffer;
 
   constructor(private readonly codexBin: string) {
@@ -17,9 +17,22 @@ abstract class ProcessRunner {
 
   abstract listen(): string;
 
-  abstract endpoint(): CodexEndpointConfig;
+  protected abstract watchEndpoint(
+    child: ChildProcessWithoutNullStreams,
+    serverEpoch: string,
+    ready: (endpoint: CodexEndpointConfig) => void,
+  ): void;
 
   abstract kind(): string;
+
+  isReady(): boolean {
+    return this.endpointConfig !== undefined;
+  }
+
+  endpoint(): CodexEndpointConfig {
+    if (!this.endpointConfig) throw new Error('CodexAppServer is not ready');
+    return this.endpointConfig;
+  }
 
   async launch(): Promise<void> {
     const serverEpoch = randomUUID();
@@ -39,10 +52,11 @@ abstract class ProcessRunner {
     });
     let timeout: NodeJS.Timeout | undefined;
     try {
-      this.serverEpoch = await new Promise<string>((resolve, reject) => {
+      this.endpointConfig = await new Promise<CodexEndpointConfig>((resolve, reject) => {
         timeout = setTimeout(() => reject(new Error('Codex app-server startup timeout')), 10_000);
         child.once('error', reject);
         child.once('exit', (code, signal) => {
+          this.endpointConfig = undefined;
           // Descendants can keep the pipes open after the app-server itself exits.
           signalGroup(child, 'SIGKILL');
           reject(new Error(`Codex app-server exited (code=${code}, signal=${signal})`));
@@ -50,8 +64,7 @@ abstract class ProcessRunner {
         child.stderr.on('data', (chunk) => {
           this.stderr = Buffer.concat([this.stderr, chunk]).subarray(-8192);
         });
-        child.stdout.resume();
-        resolve(serverEpoch);
+        this.watchEndpoint(child, serverEpoch, resolve);
       });
       this.logger.info(
         {
@@ -65,7 +78,7 @@ abstract class ProcessRunner {
     } catch (error) {
       await this.terminate();
       throw new Error(
-        `Codex app-server startup failed: ${error instanceof Error ? error.message : String(error)}`,
+        `Codex app-server startup failed: ${error instanceof Error ? error.message : String(error)}${this.stderr.length ? `\n${this.stderr.toString('utf8')}` : ''}`,
         { cause: error },
       );
     } finally {
@@ -74,6 +87,7 @@ abstract class ProcessRunner {
   }
 
   async terminate(): Promise<void> {
+    this.endpointConfig = undefined;
     const child = this.child;
     if (!child) return;
     const timeout = setTimeout(() => signalGroup(child, 'SIGKILL'), 3000);
@@ -95,16 +109,19 @@ class CodexStdioProcessRunner extends ProcessRunner {
     return 'stdio://';
   }
 
-  endpoint(): CodexEndpointConfig {
-    if (this.child) {
-      return {
+  protected watchEndpoint(
+    child: ChildProcessWithoutNullStreams,
+    serverEpoch: string,
+    ready: (endpoint: CodexEndpointConfig) => void,
+  ): void {
+    child.once('spawn', () => {
+      ready({
         kind: this.kind(),
-        stdin: this.child.stdin,
-        stdout: this.child.stdout,
-        serverEpoch: this.serverEpoch ?? '',
-      };
-    }
-    throw new Error('unresolved stdio endpoint config');
+        stdin: child.stdin,
+        stdout: child.stdout,
+        serverEpoch,
+      });
+    });
   }
 }
 
@@ -113,18 +130,27 @@ class CodexWebSocketProcessRunner extends ProcessRunner {
     return 'ws://127.0.0.1:0';
   }
 
-  endpoint(): CodexEndpointConfig {
-    const address = this.stderr
-      .toString('utf8')
-      .match(/listening on: (ws:\/\/127\.0\.0\.1:(\d+))\r?\n/);
-    if (address && Number(address[2]) > 0 && Number(address[2]) <= 65535) {
-      return {
-        kind: this.kind(),
-        url: address[1],
-        serverEpoch: this.serverEpoch ?? '',
-      };
-    }
-    throw new Error('unresolved websocket endpoint config');
+  protected watchEndpoint(
+    child: ChildProcessWithoutNullStreams,
+    serverEpoch: string,
+    ready: (endpoint: CodexEndpointConfig) => void,
+  ): void {
+    child.stdout.resume();
+    const onData = () => {
+      // shortcut: 依赖 Codex 的监听地址日志；CLI 修改格式时同步更新这一处。
+      const address = this.stderr
+        .toString('utf8')
+        .match(/listening on: (ws:\/\/127\.0\.0\.1:(\d+))\r?\n/);
+      if (address && Number(address[2]) > 0 && Number(address[2]) <= 65535) {
+        child.stderr.off('data', onData);
+        ready({
+          kind: this.kind(),
+          url: address[1],
+          serverEpoch,
+        });
+      }
+    };
+    child.stderr.on('data', onData);
   }
 
   kind(): 'websocket' {
@@ -140,9 +166,10 @@ export class CodexAppServer {
 
   async start(): Promise<void> {
     if (this.changing) throw new Error('CodexAppServer start/stop is in progress');
-    if (this.processRunner) return;
+    if (this.processRunner?.isReady()) return;
     this.changing = true;
     try {
+      await this.processRunner?.terminate();
       this.processRunner = this.createProcessRunner();
       await this.processRunner.launch();
     } finally {
