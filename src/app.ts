@@ -7,9 +7,9 @@ export class App {
 
   async start(): Promise<void> {
     const codexAppServer = new CodexAppServer(this.config);
-    const codexRpcEngine = new CodexRpcEngine(codexAppServer.endpoint);
-
     await codexAppServer.start();
+
+    const codexRpcEngine = new CodexRpcEngine(codexAppServer.endpoint);
     await codexRpcEngine.connect();
   }
 

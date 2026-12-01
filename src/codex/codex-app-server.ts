@@ -1,5 +1,5 @@
 import type { Config } from '../config';
-import type { EventDispatcher } from '../event-dispatcher';
+import type { CodexEndpointConfig } from './types';
 
 export class CodexAppServer {
   constructor(private readonly config: Config) {}
@@ -12,7 +12,7 @@ export class CodexAppServer {
     throw new Error('CodexAppServer.stop is not implemented');
   }
 
-  endpoint(): string {
+  endpoint(): CodexEndpointConfig {
     throw new Error('CodexAppServer.endpoint is not implemented');
   }
 }

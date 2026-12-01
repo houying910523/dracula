@@ -5,10 +5,20 @@ import type { Duplex } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { EventDispatcher } from '../event-dispatcher';
-import { CodexProtocolError, CodexRpcEngine } from './codex-rpc-engine';
+import { CodexProtocolError, type CodexEndpoint } from './codex-endpoint';
+import { CodexRpcEngine } from './codex-rpc-engine';
 
 type Request = { id?: number; method: string };
+
+// 保留 WebSocket 实现的行为与资源清理断言，不扩展生产侧的传输接口。
+type WebsocketEndpointUnderTest = CodexEndpoint & {
+  send(method: string, params: Record<string, unknown>): Promise<unknown>;
+  isConnected(): boolean;
+  logger: { level: string };
+  ws?: WebSocket;
+  pendingRequests: ReadonlyMap<number, unknown>;
+  reconnectTimer?: NodeJS.Timeout;
+};
 
 async function within<T>(promise: Promise<T>, milliseconds = 1000): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -25,8 +35,8 @@ async function within<T>(promise: Promise<T>, milliseconds = 1000): Promise<T> {
 }
 
 function client(t: TestContext, url: string) {
-  const engine = new CodexRpcEngine(() => url);
-  const endpoint = engine['codexEndpoint'];
+  const engine = new CodexRpcEngine(() => ({ kind: 'websocket', url, serverEpoch: 'test' }));
+  const endpoint = engine['codexEndpoint'] as WebsocketEndpointUnderTest;
   endpoint['logger'].level = 'silent';
   t.after(() => endpoint.disconnect());
   return { engine, endpoint };
@@ -208,13 +218,13 @@ void test('failure to send initialized rejects connect and clears readiness', as
   const { engine, endpoint } = await server(t, (ws, request) => {
     ws.send(JSON.stringify({ id: request.id, result: {} }));
   });
-  const sendRequest = endpoint.sendRequest.bind(endpoint);
+  const sendFrame = endpoint.sendFrame.bind(endpoint);
   t.mock.method(
     endpoint,
-    'sendRequest',
+    'sendFrame',
     (id: number | undefined, method: string, params?: Record<string, unknown>) => {
       if (method === 'initialized') return Promise.reject(new Error('notification write failed'));
-      return sendRequest(id, method, params);
+      return sendFrame(id, method, params);
     },
   );
   await assert.rejects(within(engine.connect()), /notification write failed/);

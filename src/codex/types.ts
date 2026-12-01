@@ -1,3 +1,23 @@
+export type EndpointCallback = {
+  onFrame(frame: string): void;
+  onClose(error: Error): void;
+};
+
+export type CodexStdioEndpointConfig = {
+  kind: 'stdio';
+  stdin: NodeJS.WritableStream;
+  stdout: NodeJS.ReadableStream;
+  serverEpoch: string;
+};
+
+export type CodexWebsocketEndpointConfig = {
+  kind: 'websocket';
+  url: string;
+  serverEpoch: string;
+};
+
+export type CodexEndpointConfig = CodexStdioEndpointConfig | CodexWebsocketEndpointConfig;
+
 export type RpcId = string | number;
 export type AppServerState = 'stopped' | 'starting' | 'ready' | 'stopping' | 'backoff';
 
