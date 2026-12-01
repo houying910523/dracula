@@ -4,26 +4,30 @@ import { pino } from 'pino';
 import type { Config } from '../config';
 import type { CodexEndpointConfig } from './types';
 
-abstract class ProcessRunner {
+type EndpointResolver = {
+  kind: string;
+  resolve(
+    child: ChildProcessWithoutNullStreams,
+    serverEpoch: string,
+    ready: (endpoint: CodexEndpointConfig) => void,
+    getStderr: () => Buffer,
+  ): void;
+  listen(): string;
+};
+
+class ProcessRunner {
   protected child?: ChildProcessWithoutNullStreams;
   protected closed?: Promise<void>;
   protected readonly logger = pino({ level: 'info' });
   private endpointConfig?: CodexEndpointConfig;
   protected stderr: Buffer;
 
-  constructor(private readonly codexBin: string) {
+  constructor(
+    private readonly codexBin: string,
+    private readonly endpointResolver: EndpointResolver,
+  ) {
     this.stderr = Buffer.alloc(0);
   }
-
-  abstract listen(): string;
-
-  protected abstract watchEndpoint(
-    child: ChildProcessWithoutNullStreams,
-    serverEpoch: string,
-    ready: (endpoint: CodexEndpointConfig) => void,
-  ): void;
-
-  abstract kind(): string;
 
   isReady(): boolean {
     return this.endpointConfig !== undefined;
@@ -36,7 +40,7 @@ abstract class ProcessRunner {
 
   async launch(): Promise<void> {
     const serverEpoch = randomUUID();
-    const child = spawn(this.codexBin, ['app-server', '--listen', this.listen()], {
+    const child = spawn(this.codexBin, ['app-server', '--listen', this.endpointResolver.listen()], {
       shell: false,
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -64,13 +68,13 @@ abstract class ProcessRunner {
         child.stderr.on('data', (chunk) => {
           this.stderr = Buffer.concat([this.stderr, chunk]).subarray(-8192);
         });
-        this.watchEndpoint(child, serverEpoch, resolve);
+        this.endpointResolver.resolve(child, serverEpoch, resolve, () => this.stderr);
       });
       this.logger.info(
         {
           serverEpoch,
           childPid: child.pid,
-          transport: this.kind(),
+          transport: this.endpointResolver.kind,
           stderr: this.stderr.toString(),
         },
         'Codex app-server started',
@@ -97,64 +101,6 @@ abstract class ProcessRunner {
     } finally {
       clearTimeout(timeout);
     }
-  }
-}
-
-class CodexStdioProcessRunner extends ProcessRunner {
-  kind(): 'stdio' {
-    return 'stdio';
-  }
-
-  listen(): string {
-    return 'stdio://';
-  }
-
-  protected watchEndpoint(
-    child: ChildProcessWithoutNullStreams,
-    serverEpoch: string,
-    ready: (endpoint: CodexEndpointConfig) => void,
-  ): void {
-    child.once('spawn', () => {
-      ready({
-        kind: this.kind(),
-        stdin: child.stdin,
-        stdout: child.stdout,
-        serverEpoch,
-      });
-    });
-  }
-}
-
-class CodexWebSocketProcessRunner extends ProcessRunner {
-  listen(): string {
-    return 'ws://127.0.0.1:0';
-  }
-
-  protected watchEndpoint(
-    child: ChildProcessWithoutNullStreams,
-    serverEpoch: string,
-    ready: (endpoint: CodexEndpointConfig) => void,
-  ): void {
-    child.stdout.resume();
-    const onData = () => {
-      // shortcut: 依赖 Codex 的监听地址日志；CLI 修改格式时同步更新这一处。
-      const address = this.stderr
-        .toString('utf8')
-        .match(/listening on: (ws:\/\/127\.0\.0\.1:(\d+))\r?\n/);
-      if (address && Number(address[2]) > 0 && Number(address[2]) <= 65535) {
-        child.stderr.off('data', onData);
-        ready({
-          kind: this.kind(),
-          url: address[1],
-          serverEpoch,
-        });
-      }
-    };
-    child.stderr.on('data', onData);
-  }
-
-  kind(): 'websocket' {
-    return 'websocket';
   }
 }
 
@@ -197,8 +143,54 @@ export class CodexAppServer {
 
   createProcessRunner(): ProcessRunner {
     const transport = this.config.codexTransport ?? 'stdio';
-    if (transport === 'stdio') return new CodexStdioProcessRunner(this.config.codexBin);
-    if (transport === 'websocket') return new CodexWebSocketProcessRunner(this.config.codexBin);
+    let endpointResolver: EndpointResolver | undefined = undefined;
+    if (transport === 'stdio') {
+      endpointResolver = {
+        kind: 'stdio',
+        listen: () => 'stdio://',
+        resolve: (
+          child: ChildProcessWithoutNullStreams,
+          serverEpoch: string,
+          ready: (endpoint: CodexEndpointConfig) => void,
+        ) => {
+          child.once('spawn', () => {
+            ready({
+              kind: 'stdio',
+              stdin: child.stdin,
+              stdout: child.stdout,
+              serverEpoch,
+            });
+          });
+        },
+      };
+    }
+    if (transport === 'websocket') {
+      endpointResolver = {
+        kind: 'websocket',
+        listen: () => 'ws://127.0.0.1:0',
+        resolve: (child, serverEpoch, ready, stderr) => {
+          child.stdout.resume();
+          const onData = () => {
+            // shortcut: 依赖 Codex 的监听地址日志；CLI 修改格式时同步更新这一处。
+            const address = stderr()
+              .toString('utf8')
+              .match(/listening on: (ws:\/\/127\.0\.0\.1:(\d+))\r?\n/);
+            if (address && Number(address[2]) > 0 && Number(address[2]) <= 65535) {
+              child.stderr.off('data', onData);
+              ready({
+                kind: 'websocket',
+                url: address[1],
+                serverEpoch,
+              });
+            }
+          };
+          child.stderr.on('data', onData);
+        },
+      };
+    }
+    if (endpointResolver) {
+      return new ProcessRunner(this.config.codexBin, endpointResolver);
+    }
     throw new Error('unsupported codex transport kind');
   }
 }
