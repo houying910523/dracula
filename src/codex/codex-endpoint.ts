@@ -1,4 +1,5 @@
-import { pino, type Logger } from 'pino';
+import { createInterface, type Interface } from 'node:readline';
+import { pino } from 'pino';
 import { WebSocket } from 'ws';
 import type {
   CodexEndpointConfig,
@@ -7,157 +8,116 @@ import type {
   EndpointCallback,
 } from './types';
 
-type PendingRequest = {
-  resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
-  id: number;
-  method: string;
-  timeout: NodeJS.Timeout;
-};
-type CodexRequest = {
-  jsonrpc: string;
-  id?: number;
-  params?: Record<string, unknown>;
-  method?: string;
-};
 export class CodexProtocolError extends Error {}
 export class CodexGatewayError extends Error {}
 
 export interface CodexEndpoint {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
+  isConnected(): boolean;
   request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
 }
 
-class CodexStdioEndpoint implements CodexEndpoint {
-  constructor(
-    private readonly config: CodexStdioEndpointConfig,
-    private readonly callback: EndpointCallback,
-  ) {}
+type PendingRequest = {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  method: string;
+  timeout: NodeJS.Timeout;
+};
 
-  async connect(): Promise<void> {}
-
-  async disconnect(): Promise<void> {}
-
-  async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
-    return new Promise((resolve) => {
-      resolve({} as T);
-    });
-  }
-}
-
-class CodexWebsocketEndpoint implements CodexEndpoint {
-  constructor(
-    private readonly config: CodexWebsocketEndpointConfig,
-    private readonly callback: EndpointCallback,
-  ) {
-    this.logger = pino({
-      level: 'info',
-    });
-  }
-
-  private ws?: WebSocket;
+abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
+  protected abstract readonly kind: CodexEndpointConfig['kind'];
   private nextId = 1;
+  private active = false;
   private connected = false;
   private connecting?: Promise<void>;
   private intentionallyClosed = false;
   private readonly pendingRequests = new Map<number, PendingRequest>();
   private reconnectTimer?: NodeJS.Timeout;
-  private logger: Logger;
+  private readonly logger = pino({ level: 'info' });
+
+  constructor(
+    protected readonly endpointConfig: T,
+    private readonly callback: EndpointCallback,
+  ) {}
+
+  protected abstract openTransport(): Promise<void>;
+  protected abstract closeTransport(): Promise<void>;
+  protected abstract writeFrame(frame: string): Promise<void>;
 
   async connect(): Promise<void> {
-    if (this.connecting) {
-      return this.connecting;
-    }
-    if (this.connected) {
-      return Promise.resolve();
-    }
-
+    if (this.connecting) return this.connecting;
+    if (this.connected) return;
     this.intentionallyClosed = false;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
-    this.connecting = this.initialize().finally(() => {
-      this.connecting = undefined;
-    });
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.active = true;
+    this.connecting = this.initialize()
+      .catch(async (error: unknown) => {
+        this.clearConnection(new CodexGatewayError('Codex initialization failed'));
+        await this.closeTransport();
+        this.scheduleReconnect();
+        throw error;
+      })
+      .finally(() => {
+        this.connecting = undefined;
+      });
     return this.connecting;
   }
 
   private async initialize(): Promise<void> {
-    let ws: WebSocket | undefined;
-    try {
-      ws = await this.openSocket();
-      await this.request('initialize', {
-        clientInfo: {
-          name: 'codex_vscode',
-          title: 'Codex VS Code Extension',
-          version: '0.1.0',
-        },
-      });
-      await this.sendMessage(undefined, 'initialized');
-      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
-        throw new CodexGatewayError('Codex WebSocket closed during initialization');
-      }
-      this.connected = true;
-    } catch (error) {
-      if (ws) {
-        this.closeSocket(ws, new CodexGatewayError('Codex initialization failed'));
-      }
-      this.scheduleReconnect();
-      throw error;
-    }
+    await this.openTransport();
+    if (!this.active) throw new CodexGatewayError('Codex connection closed');
+    await this.requestForResponse('initialize', {
+      clientInfo: {
+        name: 'codex_vscode',
+        title: 'Codex VS Code Extension',
+        version: '0.1.0',
+      },
+    });
+    await this.writeFrame(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }));
+    if (!this.active) throw new CodexGatewayError('Codex connection closed');
+    this.connected = true;
   }
 
   async disconnect(): Promise<void> {
     this.intentionallyClosed = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
-
-    if (!this.ws) {
-      this.connected = false;
-      return;
-    }
-
-    const ws = this.ws;
-    await new Promise<void>((resolve) => {
-      ws.once('close', () => resolve());
-      this.closeSocket(ws, new CodexGatewayError('Codex WebSocket closed'));
-    });
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.clearConnection(new CodexGatewayError('Codex connection closed'));
+    await this.closeTransport();
     await this.connecting?.catch(() => {});
   }
 
-  async request<T = unknown>(method: string, params: Record<string, unknown>): Promise<T> {
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    if (this.intentionallyClosed) throw new CodexGatewayError('Codex is not connected');
     await this.connect();
     return this.requestForResponse<T>(method, params);
   }
 
-  private async requestForResponse<T = unknown>(
+  private async requestForResponse<T>(
     method: string,
-    params: Record<string, unknown>,
+    params?: Record<string, unknown>,
   ): Promise<T> {
-    const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      throw new CodexGatewayError('Codex WebSocket is not connected');
-    }
+    if (!this.active) throw new CodexGatewayError('Codex is not connected');
     const id = this.nextId++;
-
+    const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params });
     return new Promise<T>((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(id);
         reject(new CodexProtocolError(`Codex request timed out: ${method}`));
       }, 20_000);
-
       this.pendingRequests.set(id, {
         resolve: (value) => resolve(value as T),
         reject,
-        id,
         method,
         timeout,
       });
-      this.sendMessage(id, method, params).catch((error) => {
+      this.writeFrame(frame).catch((error: unknown) => {
         clearTimeout(timeout);
         this.pendingRequests.delete(id);
         reject(error);
@@ -165,114 +125,211 @@ class CodexWebsocketEndpoint implements CodexEndpoint {
     });
   }
 
-  private async sendMessage(
-    id: number | undefined,
-    method: string,
-    params?: Record<string, unknown>,
-  ): Promise<unknown> {
-    const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      throw new CodexGatewayError('Codex WebSocket is not connected');
-    }
-    const response: CodexRequest = {
-      jsonrpc: '2.0',
-      id: id,
-      params: params,
-    };
-    if (method) {
-      response.method = method;
-    }
-    const payload = JSON.stringify(response);
-    return new Promise((resolve, reject) => {
-      ws.send(payload, (error?: Error) => {
-        if (error) {
-          reject(error);
-        } else {
-          resolve(payload);
-        }
-      });
-    });
-  }
-
-  handleMessage(message: string): void {
-    const payload = JSON.parse(message);
-    const id: number = payload.id;
-    const pending = this.pendingRequests.get(id);
-    if (pending) {
-      clearTimeout(pending.timeout);
-      this.pendingRequests.delete(id);
-      if ('error' in payload) {
-        pending.reject(
-          new CodexProtocolError(
-            `Codex request failed: ${pending.method} (${payload.error?.code}): ${payload.error?.message}`,
-            { cause: payload.error },
-          ),
-        );
-      } else {
-        pending.resolve(payload.result);
+  protected readonly handleMessage = (frame: string): void => {
+    let payload: Record<string, unknown>;
+    try {
+      const value: unknown = JSON.parse(frame);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('Expected an RPC object');
       }
-    } else {
-      this.callback.onFrame(message);
-    }
-  }
-
-  isConnected(): boolean {
-    return this.connected;
-  }
-
-  private openSocket(): Promise<WebSocket> {
-    return new Promise<WebSocket>((resolve, reject) => {
-      this.logger.info({ wsUrl: this.config.url }, 'Connecting to Codex WebSocket');
-
-      const ws = new WebSocket(this.config.url, { handshakeTimeout: 10_000 });
-      this.ws = ws;
-
-      ws.on('open', () => {
-        this.logger.info('Connected to Codex WebSocket');
-        resolve(ws);
-      });
-
-      ws.on('message', (payload) => {
-        if (this.ws === ws) {
-          this.handleMessage(this.toMessageString(payload));
+      payload = value as Record<string, unknown>;
+      if ('method' in payload) {
+        if (
+          typeof payload.method !== 'string' ||
+          ('id' in payload && typeof payload.id !== 'number' && typeof payload.id !== 'string')
+        ) {
+          throw new Error('Invalid RPC method or id');
         }
-      });
-
-      ws.on('error', (error) => {
-        this.logger.error(
-          {
-            error,
-          },
-          'Codex WebSocket error',
-        );
-        reject(error);
-        this.closeSocket(ws, error);
-      });
-
-      ws.on('close', () => {
-        this.logger.warn('Codex WebSocket closed');
-        const error = new CodexGatewayError('Codex WebSocket closed');
-        reject(error);
-        this.closeSocket(ws, error);
-      });
-    });
-  }
-
-  private closeSocket(ws: WebSocket, error: Error): void {
-    if (this.ws !== ws) {
+      } else if (
+        (typeof payload.id !== 'number' && typeof payload.id !== 'string') ||
+        'result' in payload === 'error' in payload
+      ) {
+        throw new Error('Invalid RPC response');
+      }
+      if ('error' in payload) {
+        const error = payload.error;
+        if (
+          !error ||
+          typeof error !== 'object' ||
+          !('code' in error) ||
+          typeof error.code !== 'number' ||
+          !('message' in error) ||
+          typeof error.message !== 'string'
+        ) {
+          throw new Error('Invalid RPC error');
+        }
+      }
+    } catch (cause) {
+      this.handleClose(new CodexProtocolError('Invalid Codex RPC frame', { cause }));
       return;
     }
-    this.ws = undefined;
+    if ('method' in payload) {
+      this.callback.onFrame(frame);
+      return;
+    }
+    if (typeof payload.id !== 'number') return;
+    const pending = this.pendingRequests.get(payload.id);
+    if (!pending) return;
+    clearTimeout(pending.timeout);
+    this.pendingRequests.delete(payload.id);
+    if ('error' in payload) {
+      const error = payload.error as { code: number; message: string };
+      pending.reject(
+        new CodexProtocolError(
+          `Codex request failed: ${pending.method} (${error.code}): ${error.message}`,
+          { cause: error },
+        ),
+      );
+    } else {
+      pending.resolve(payload.result);
+    }
+  };
+
+  protected readonly handleClose = (error: Error): void => {
+    if (!this.active) return;
+    this.clearConnection(error);
+    void this.closeTransport();
+    this.callback.onClose(error);
+    this.scheduleReconnect();
+  };
+
+  private clearConnection(error: Error): void {
+    this.active = false;
     this.connected = false;
     for (const pending of this.pendingRequests.values()) {
       clearTimeout(pending.timeout);
       pending.reject(error);
     }
     this.pendingRequests.clear();
-    if (ws.readyState !== WebSocket.CLOSED) {
-      ws.terminate();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.kind !== 'websocket' || this.reconnectTimer || this.intentionallyClosed) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      void this.connect().catch((error: unknown) => {
+        this.logger.error({ error }, 'Failed to reconnect Codex WebSocket');
+        this.scheduleReconnect();
+      });
+    }, 3_000);
+  }
+}
+
+class CodexStdioEndpoint extends RpcEndpoint<CodexStdioEndpointConfig> {
+  private lines?: Interface;
+  private readonly writes = new Set<(error: Error) => void>();
+
+  protected readonly kind = 'stdio';
+  private config?: CodexStdioEndpointConfig;
+
+  protected async openTransport(): Promise<void> {
+    const config = this.endpointConfig;
+    this.config = config;
+    const { stdin, stdout } = config;
+    if (!stdin.writable || !stdout.readable) {
+      throw new CodexGatewayError('Codex stdio is closed');
     }
-    this.scheduleReconnect();
+    stdin.on('error', this.handleClose);
+    stdin.on('close', this.onClose);
+    stdin.on('finish', this.onClose);
+    stdout.on('close', this.onClose);
+    this.lines = createInterface({ input: stdout, crlfDelay: Infinity, terminal: false });
+    this.lines.on('line', this.handleMessage);
+    this.lines.on('close', this.onClose);
+    this.lines.on('error', this.handleClose);
+  }
+
+  protected async closeTransport(): Promise<void> {
+    const lines = this.lines;
+    if (!lines || !this.config) return;
+    this.lines = undefined;
+    lines.off('line', this.handleMessage);
+    lines.off('close', this.onClose);
+    lines.close();
+    lines.off('error', this.handleClose);
+    const { stdin, stdout } = this.config;
+    stdin.off('error', this.handleClose);
+    stdin.off('close', this.onClose);
+    stdin.off('finish', this.onClose);
+    stdout.off('close', this.onClose);
+    const error = new CodexGatewayError('Codex stdio closed');
+    for (const reject of this.writes) reject(error);
+    this.writes.clear();
+  }
+
+  protected async writeFrame(frame: string): Promise<void> {
+    const config = this.config;
+    if (!this.lines || !config) throw new CodexGatewayError('Codex stdio is not connected');
+    await new Promise<void>((resolve, reject) => {
+      this.writes.add(reject);
+      try {
+        // The write callback waits for flushing, including when write() returns false.
+        config.stdin.write(`${frame}\n`, (error?: Error | null) => {
+          this.writes.delete(reject);
+          if (error) reject(error);
+          else resolve();
+        });
+      } catch (error) {
+        this.writes.delete(reject);
+        reject(error);
+      }
+    });
+  }
+
+  private readonly onClose = (): void => {
+    this.handleClose(new CodexGatewayError('Codex stdio closed'));
+  };
+}
+
+class CodexWebsocketEndpoint extends RpcEndpoint<CodexWebsocketEndpointConfig> {
+  private ws?: WebSocket;
+  protected readonly kind = 'websocket';
+
+  protected async openTransport(): Promise<void> {
+    const config = this.endpointConfig;
+    const ws = new WebSocket(config.url, { handshakeTimeout: 10_000 });
+    this.ws = ws;
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.on('message', (payload) => {
+        if (this.ws !== ws) return;
+        this.handleMessage(this.toMessageString(payload));
+      });
+      const close = (error: Error) => {
+        reject(error);
+        if (this.ws !== ws) return;
+        this.ws = undefined;
+        if (ws.readyState !== WebSocket.CLOSED) ws.terminate();
+        this.handleClose(error);
+      };
+      ws.on('error', close);
+      ws.on('close', () => close(new CodexGatewayError('Codex WebSocket closed')));
+    });
+  }
+
+  protected async closeTransport(): Promise<void> {
+    const ws = this.ws;
+    if (!ws) return;
+    this.ws = undefined;
+    if (ws.readyState !== WebSocket.CLOSED) {
+      await new Promise<void>((resolve) => {
+        ws.once('close', resolve);
+        ws.terminate();
+      });
+    }
+  }
+
+  protected async writeFrame(frame: string): Promise<void> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new CodexGatewayError('Codex WebSocket is not connected');
+    }
+    await new Promise<void>((resolve, reject) => {
+      ws.send(frame, (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
   }
 
   private toMessageString(payload: WebSocket.RawData): string {
@@ -286,36 +343,18 @@ class CodexWebsocketEndpoint implements CodexEndpoint {
 
     return payload.toString('utf8');
   }
-
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer || this.intentionallyClosed) {
-      return;
-    }
-
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = undefined;
-      void this.connect().catch((error) => {
-        this.logger.error(
-          {
-            error,
-          },
-          'Failed to reconnect Codex WebSocket',
-        );
-        this.scheduleReconnect();
-      });
-    }, 3_000);
-  }
 }
 
 export function createCodexEndpoint(
-  endpointConfig: CodexEndpointConfig,
+  config: CodexEndpointConfig,
   callback: EndpointCallback,
 ): CodexEndpoint {
-  if (endpointConfig.kind === 'stdio') {
-    return new CodexStdioEndpoint(endpointConfig, callback);
-  } else if (endpointConfig.kind === 'websocket') {
-    return new CodexWebsocketEndpoint(endpointConfig, callback);
+  const kind = config.kind;
+  if (kind === 'stdio') {
+    return new CodexStdioEndpoint(config, callback);
+  } else if (kind === 'websocket') {
+    return new CodexWebsocketEndpoint(config, callback);
   } else {
-    throw Error('unsupported codex endpoint type');
+    throw new Error('unsupported codex endpoint type');
   }
 }

@@ -2,6 +2,8 @@
 
 日期：2026-11-30
 
+> 2026-12-02 边界调整：本文保留为历史计划。当前采用 `Endpoint.request(method, params)`，连接、握手、请求匹配、超时和重连内化到 Endpoint；`RpcEndpoint` 基类复用公共逻辑，stdio/WebSocket 子类实现传输差异。RpcEngine 委托 Endpoint，负责上层业务方法和事件入口。下文关于 `sendFrame` 公共接口及 RpcEngine 管理连接/协议状态的设计已被替代。
+
 本文只定义 `src/codex/codex-app-server.ts`、`src/codex/codex-rpc-engine.ts` 以及调用方的改造目标和技术方案。它不是完整 v1 方案，也不覆盖飞书、会话、任务调度和卡片渲染。
 
 ## 1. 背景

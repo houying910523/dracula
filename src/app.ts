@@ -3,15 +3,29 @@ import { CodexRpcEngine } from './codex/codex-rpc-engine';
 import type { Config } from './config';
 
 export class App {
-  constructor(private readonly config: Config) {}
+  private readonly codexAppServer: CodexAppServer;
+  private readonly codexRpcEngine: CodexRpcEngine;
 
-  async start(): Promise<void> {
-    const codexAppServer = new CodexAppServer(this.config);
-    await codexAppServer.start();
-
-    const codexRpcEngine = new CodexRpcEngine(() => codexAppServer.endpoint());
-    await codexRpcEngine.connect();
+  constructor(config: Config) {
+    this.codexAppServer = new CodexAppServer(config);
+    this.codexRpcEngine = new CodexRpcEngine(() => this.codexAppServer.endpoint());
   }
 
-  async stop(): Promise<void> {}
+  async start(): Promise<void> {
+    try {
+      await this.codexAppServer.start();
+      await this.codexRpcEngine.connect();
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
+  }
+
+  async stop(): Promise<void> {
+    try {
+      await this.codexRpcEngine.disconnect();
+    } finally {
+      await this.codexAppServer.stop();
+    }
+  }
 }

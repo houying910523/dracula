@@ -8,24 +8,38 @@ import type {
 } from './types';
 
 export class CodexRpcEngine {
-  private codexEndpoint: CodexEndpoint;
-  constructor(endpointConfig: () => CodexEndpointConfig) {
-    this.codexEndpoint = createCodexEndpoint(endpointConfig(), {
-      onFrame: this.onMessage,
-      onClose: (error: Error) => {
-        // TODO:
-      },
-    });
+  private codexEndpoint?: CodexEndpoint;
+
+  constructor(private readonly endpointConfig: () => CodexEndpointConfig) {}
+
+  private endpoint(): CodexEndpoint {
+    return (this.codexEndpoint ??= createCodexEndpoint(this.endpointConfig(), {
+      onFrame: (frame) => this.onMessage(frame),
+      onClose: (error) => this.onClose(error),
+    }));
   }
 
   async connect(): Promise<void> {
-    await this.codexEndpoint.connect();
+    await this.endpoint().connect();
   }
 
-  onMessage(msg: string): void {}
+  async disconnect(): Promise<void> {
+    await this.codexEndpoint?.disconnect();
+  }
+
+  isConnected(): boolean {
+    return this.codexEndpoint?.isConnected() ?? false;
+  }
+
+  async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    return this.endpoint().request<T>(method, params);
+  }
+
+  // Notifications, server requests and connection closure will enter EventDispatcher here.
+  onMessage(_frame: string): void {}
+  onClose(_error: Error): void {}
 
   async listThread(): Promise<ThreadReference[]> {
-    // this.codexEndpoint.sendFrame()
     throw new Error('CodexRpcEngine.listThread is not implemented');
   }
 

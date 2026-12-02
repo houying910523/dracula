@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createConnection } from 'node:net';
+import { App } from '../app';
+import { CodexRpcEngine } from './codex-rpc-engine';
 import type { Config } from '../config';
 import { CodexAppServer } from './codex-app-server';
 
@@ -266,3 +268,44 @@ for (const action of ['stop', 'exit'] as const) {
     });
   });
 }
+
+void test('App connects after process start and disconnects before stopping the process', async (t) => {
+  const { config } = await fixture(t);
+  const calls: string[] = [];
+  t.mock.method(CodexAppServer.prototype, 'start', async () => {
+    calls.push('start');
+  });
+  t.mock.method(CodexRpcEngine.prototype, 'connect', async () => {
+    calls.push('connect');
+  });
+  t.mock.method(CodexRpcEngine.prototype, 'disconnect', async () => {
+    calls.push('disconnect');
+  });
+  t.mock.method(CodexAppServer.prototype, 'stop', async () => {
+    calls.push('stop');
+  });
+  const app = new App(config);
+  await app.start();
+  await app.stop();
+  assert.deepEqual(calls, ['start', 'connect', 'disconnect', 'stop']);
+});
+
+void test('App releases RPC and process resources when the handshake fails', async (t) => {
+  const { config } = await fixture(t);
+  const calls: string[] = [];
+  t.mock.method(CodexAppServer.prototype, 'start', async () => {
+    calls.push('start');
+  });
+  t.mock.method(CodexRpcEngine.prototype, 'connect', async () => {
+    throw new Error('handshake failed');
+  });
+  t.mock.method(CodexRpcEngine.prototype, 'disconnect', async () => {
+    calls.push('disconnect');
+  });
+  t.mock.method(CodexAppServer.prototype, 'stop', async () => {
+    calls.push('stop');
+  });
+  const app = new App(config);
+  await assert.rejects(app.start(), /handshake failed/);
+  assert.deepEqual(calls, ['start', 'disconnect', 'stop']);
+});

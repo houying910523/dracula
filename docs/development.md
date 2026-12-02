@@ -37,3 +37,15 @@ Prettier 格式化 `src/**/*.ts`、根目录 JSON 和 ESLint 配置，并遵循 
 设为 TypeScript / JSON / JavaScript 的默认格式化工具并启用 Format on Save。
 
 类型检查继续使用 `tsc`，打包继续使用 esbuild；无需额外引入 Babel。
+
+## Codex 模块自检
+
+- `pnpm test:codex`：运行现有 Codex 单测和 `src/codex/codex-driver.ts` 真实 CLI 驱动。
+- `pnpm test:codex:live`：只运行真实 CLI 驱动；默认使用 PATH 中的 `codex`，可通过 `CODEX_BIN` 指定可执行文件。
+
+也可以用 `npm run test:codex` / `npm run test:codex:live` 执行相同脚本。
+
+驱动实际连接 stdio 和 WebSocket，检查模块间接线、握手、线程列表查询、错误响应、断开接口及关闭回调；每项完成后清理连接和子进程。
+不需要飞书配置，不提交模型任务，不打印线程内容。当前未实现的业务方法列为 TODO；其他断言失败会使命令返回非零退出码，不能仅凭原有单测通过判断模块可用。
+驱动通过公开的 `RpcEngine.request()` 查询，验证真实握手与响应匹配；通过 `disconnect()` 清理连接，不替换消息处理器。
+Endpoint 通过 `request(method, params)` 完成 RPC 调用，内部管理连接、握手、请求编号、响应匹配、超时和 WebSocket 重连。RpcEngine 委托 Endpoint，保留业务方法及事件处理入口。stdio 不自动重连；使用配置读取函数创建的 Endpoint 在进程重启后重新 `connect()` 时获取新的流。
