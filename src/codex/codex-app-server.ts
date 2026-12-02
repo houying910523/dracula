@@ -1,5 +1,6 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { stripVTControlCharacters } from 'node:util';
 import { pino } from 'pino';
 import type { Config } from '../config';
 import type { CodexEndpointConfig } from './types';
@@ -172,9 +173,9 @@ export class CodexAppServer {
           child.stdout.resume();
           const onData = () => {
             // shortcut: 依赖 Codex 的监听地址日志；CLI 修改格式时同步更新这一处。
-            const address = stderr()
-              .toString('utf8')
-              .match(/listening on: (ws:\/\/127\.0\.0\.1:(\d+))\r?\n/);
+            const address = stripVTControlCharacters(stderr().toString('utf8')).match(
+              /listening on: (ws:\/\/127\.0\.0\.1:(\d+))\r?\n/,
+            );
             if (address && Number(address[2]) > 0 && Number(address[2]) <= 65535) {
               child.stderr.off('data', onData);
               ready({

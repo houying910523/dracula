@@ -50,8 +50,12 @@ if (url === 'stdio://') {
   }));
   setTimeout(() => listener.listen(Number(address.port), address.hostname, () => {
     const port = String(listener.address().port);
-    process.stderr.write('  listening on: ws://127.0.0.1:' + port.slice(0, 2));
-    setTimeout(() => process.stderr.write(port.slice(2) + '\\n'), 10);
+    const prefix = mode === 'colored'
+      ? '  \\x1b[2mlistening on:\\x1b[0m \\x1b[32mws://127.0.0.1:'
+      : '  listening on: ws://127.0.0.1:';
+    const suffix = mode === 'colored' ? '\\x1b[0m\\n' : '\\n';
+    process.stderr.write(prefix + port.slice(0, 2));
+    setTimeout(() => process.stderr.write(port.slice(2) + suffix), 10);
   }), 100);
 }
 `,
@@ -128,26 +132,28 @@ void test('stdio supports sequential start/stop and rejects overlapping lifecycl
   assert.notEqual(server.endpoint().serverEpoch, endpoint.serverEpoch);
 });
 
-void test('websocket start waits for a loopback listener on an allocated port', async (t) => {
-  const { server, record } = await fixture(t, 'normal', 'websocket');
-  await server.start();
-  const endpoint = server.endpoint();
-  assert.equal(endpoint.kind, 'websocket');
-  if (endpoint.kind !== 'websocket') assert.fail('Expected websocket endpoint');
-  const url = new URL(endpoint.url);
-  assert.equal(url.hostname, '127.0.0.1');
-  assert.ok(Number(url.port) > 0);
-  const socket = createConnection({ host: url.hostname, port: Number(url.port) });
-  try {
-    await once(socket, 'connect');
-  } finally {
-    socket.destroy();
-  }
-  const { pid, args } = await started(record);
-  assert.deepEqual(args, ['app-server', '--listen', 'ws://127.0.0.1:0']);
-  await server.stop();
-  assertExited(pid);
-});
+for (const mode of ['normal', 'colored']) {
+  void test(`websocket start reads ${mode} chunked logs and waits for a loopback listener`, async (t) => {
+    const { server, record } = await fixture(t, mode, 'websocket');
+    await server.start();
+    const endpoint = server.endpoint();
+    assert.equal(endpoint.kind, 'websocket');
+    if (endpoint.kind !== 'websocket') assert.fail('Expected websocket endpoint');
+    const url = new URL(endpoint.url);
+    assert.equal(url.hostname, '127.0.0.1');
+    assert.ok(Number(url.port) > 0);
+    const socket = createConnection({ host: url.hostname, port: Number(url.port) });
+    try {
+      await once(socket, 'connect');
+    } finally {
+      socket.destroy();
+    }
+    const { pid, args } = await started(record);
+    assert.deepEqual(args, ['app-server', '--listen', 'ws://127.0.0.1:0']);
+    await server.stop();
+    assertExited(pid);
+  });
+}
 
 void test('stdio buffers initial output until its consumer attaches', async (t) => {
   const { server, record } = await fixture(t);

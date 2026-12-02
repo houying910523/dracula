@@ -341,7 +341,7 @@ void test('RPC timeout removes the request and a late response cannot settle a l
   const timeout = assert.rejects(engine.request('slow'), /timed out: slow/);
   await delay(0);
   const id = messages.at(-1)?.id;
-  t.mock.timers.tick(20_000);
+  t.mock.timers.tick(30_000);
   await timeout;
   assert.equal(endpointState(engine).pendingRequests.size, 0);
   const next = engine.request('next');

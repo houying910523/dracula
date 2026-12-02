@@ -6,6 +6,7 @@ import type {
   CodexStdioEndpointConfig,
   CodexWebsocketEndpointConfig,
   EndpointCallback,
+  RpcId,
 } from './types';
 
 export class CodexProtocolError extends Error {}
@@ -16,6 +17,8 @@ export interface CodexEndpoint {
   disconnect(): Promise<void>;
   isConnected(): boolean;
   request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+  respond(requestId: RpcId, result: unknown): Promise<void>;
+  respondError(requestId: RpcId, error: { code: number; message: string }): Promise<void>;
 }
 
 type PendingRequest = {
@@ -70,12 +73,16 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
     if (!this.active) throw new CodexGatewayError('Codex connection closed');
     await this.requestForResponse('initialize', {
       clientInfo: {
-        name: 'codex_vscode',
-        title: 'Codex VS Code Extension',
+        name: 'dracula',
         version: '0.1.0',
       },
+      capabilities: {
+        experimentalApi: true,
+        requiredHumanApproval: true,
+        requestAttestation: false,
+      },
     });
-    await this.writeFrame(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }));
+    await this.writeFrame(JSON.stringify({ method: 'initialized' }));
     if (!this.active) throw new CodexGatewayError('Codex connection closed');
     this.connected = true;
   }
@@ -95,8 +102,18 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
 
   async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
     if (this.intentionallyClosed) throw new CodexGatewayError('Codex is not connected');
-    await this.connect();
+    if (!this.connected) await this.connect();
     return this.requestForResponse<T>(method, params);
+  }
+
+  async respond(requestId: RpcId, result: unknown): Promise<void> {
+    if (!this.connected) throw new CodexGatewayError('Codex is not connected');
+    await this.writeFrame(JSON.stringify({ id: requestId, result }));
+  }
+
+  async respondError(requestId: RpcId, error: { code: number; message: string }): Promise<void> {
+    if (!this.connected) throw new CodexGatewayError('Codex is not connected');
+    await this.writeFrame(JSON.stringify({ id: requestId, error }));
   }
 
   private async requestForResponse<T>(
@@ -105,12 +122,13 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
   ): Promise<T> {
     if (!this.active) throw new CodexGatewayError('Codex is not connected');
     const id = this.nextId++;
-    const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    const frame = JSON.stringify({ id, method, params });
     return new Promise<T>((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(id);
         reject(new CodexProtocolError(`Codex request timed out: ${method}`));
-      }, 20_000);
+        this.callback.onTimeout?.(id, method);
+      }, 30_000);
       this.pendingRequests.set(id, {
         resolve: (value) => resolve(value as T),
         reject,
@@ -164,7 +182,11 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
       return;
     }
     if ('method' in payload) {
-      this.callback.onFrame(frame);
+      try {
+        this.callback.onFrame(frame);
+      } catch (cause) {
+        this.handleClose(new CodexProtocolError('Codex event dispatch failed', { cause }));
+      }
       return;
     }
     if (typeof payload.id !== 'number') return;
@@ -172,6 +194,18 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
     if (!pending) return;
     clearTimeout(pending.timeout);
     this.pendingRequests.delete(payload.id);
+    const outcome =
+      'error' in payload
+        ? { ok: false as const, error: payload.error as { code: number; message: string } }
+        : { ok: true as const, result: payload.result };
+    try {
+      this.callback.onResponse?.(payload.id, pending.method, outcome);
+    } catch (cause) {
+      const error = new CodexProtocolError('Codex response dispatch failed', { cause });
+      pending.reject(error);
+      this.handleClose(error);
+      return;
+    }
     if ('error' in payload) {
       const error = payload.error as { code: number; message: string };
       pending.reject(

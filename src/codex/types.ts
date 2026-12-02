@@ -1,7 +1,12 @@
 export type EndpointCallback = {
   onFrame(frame: string): void;
   onClose(error: Error): void;
+  onResponse?(rpcId: RpcId, method: string, outcome: RpcOutcome): void;
+  onTimeout?(rpcId: RpcId, method: string): void;
 };
+
+export type RpcOutcome =
+  { ok: true; result: unknown } | { ok: false; error: { code: number; message: string } };
 
 export type CodexStdioEndpointConfig = {
   kind: 'stdio';
@@ -41,6 +46,7 @@ export type TurnInput = {
 };
 
 export type CodexMethod =
+  | 'thread/list'
   | 'thread/start'
   | 'thread/resume'
   | 'thread/read'
@@ -50,7 +56,7 @@ export type CodexMethod =
   | 'turn/steer'
   | 'turn/interrupt';
 
-// 原始协议载荷待从文档指定的 Codex 版本生成类型后收窄。
+// 事件保留原始协议载荷，由消费方按具体业务语义收窄。
 export type CodexEventMap = {
   'appServer.ready': { serverEpoch: string };
   'appServer.unavailable': { serverEpoch: string; reason: string };
@@ -83,8 +89,7 @@ export type CodexEventMap = {
     serverEpoch: string;
     rpcId: RpcId;
     method: CodexMethod;
-    outcome:
-      { ok: true; result: unknown } | { ok: false; error: { code: number; message: string } };
+    outcome: RpcOutcome;
   };
   'codex.rpc.timeout': { serverEpoch: string; rpcId: RpcId; method: CodexMethod };
 };

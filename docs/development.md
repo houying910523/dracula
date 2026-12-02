@@ -46,6 +46,26 @@ Prettier 格式化 `src/**/*.ts`、根目录 JSON 和 ESLint 配置，并遵循 
 也可以用 `npm run test:codex` / `npm run test:codex:live` 执行相同脚本。
 
 驱动实际连接 stdio 和 WebSocket，检查模块间接线、握手、线程列表查询、错误响应、断开接口及关闭回调；每项完成后清理连接和子进程。
-不需要飞书配置，不提交模型任务，不打印线程内容。当前未实现的业务方法列为 TODO；其他断言失败会使命令返回非零退出码，不能仅凭原有单测通过判断模块可用。
+不需要飞书配置，不提交模型任务，不打印线程内容。线程列表适配和错误响应使用真实 CLI 验证；创建线程、执行轮次、反向响应和事件顺序使用内存 stdio 测试验证。断言失败会使命令返回非零退出码，不能仅凭原有单测通过判断模块可用。
 驱动通过公开的 `RpcEngine.request()` 查询，验证真实握手与响应匹配；通过 `disconnect()` 清理连接，不替换消息处理器。
-Endpoint 通过 `request(method, params)` 完成 RPC 调用，内部管理连接、握手、请求编号、响应匹配、超时和 WebSocket 重连。RpcEngine 委托 Endpoint，保留业务方法及事件处理入口。stdio 不自动重连；使用配置读取函数创建的 Endpoint 在进程重启后重新 `connect()` 时获取新的流。
+Endpoint 通过 `request(method, params)` 完成 RPC 调用，内部管理连接、握手、请求编号、响应匹配、30 秒超时和 WebSocket 重连，并通过 `respond` / `respondError` 写入反向响应。RpcEngine 在连接时读取配置并创建 Endpoint；进程重启后重新 `connect()` 会按新 epoch 更换 Endpoint。stdio 不自动重连，不重放已发送请求。
+
+## RpcEngine 业务接口与事件
+
+- `startThread` / `resumeThread` 返回带 epoch 的线程引用；`listThread` 遍历游标，空页不代表结束。
+- `startTurn` / `steerTurn` 将发送者、消息 ID 和正文按顺序转成文本 input，使用 operationId 作为 `clientUserMessageId`。同一线程不能并发 steer；上层负责按已持久化的输入顺序调度。
+- `readThread` 返回协议响应对象，保留原始字段；对 paginated history 补读 turns，对非 full items 补读 items。查询过程中 epoch 改变则失败，不拼接不同进程的结果。
+- 业务方法只在 ready 时发送，`interruptTurn` 成功仅代表请求成功，不宣称 turn 已结束。公开的 `request` 保留用于协议诊断，沿用 Endpoint 的自动连接行为。
+- 构造器第二个参数接收同步事件回调，例如 `event => dispatcher.dispatch(event)`。关键通知、反向请求、RPC 完成和超时在接收/超时的同步调用栈进入该回调；完成事件先于调用者 Promise 回调。连接失效发出 `appServer.unavailable`，不宣称进程已退出。
+- `respond` 校验 epoch、请求是否 pending，并保留数字/字符串 ID 的区别。响应写入后不等待虚构的 ACK，也不自动重试。未适配的反向请求或未安装事件回调时返回 `-32601`，不默认批准。
+- 当前 EventDispatcher、TaskRunner 仍为独立待实现模块。此阶段分发关键控制事件，丢弃 reasoning 和逐 token delta；完整输出来自 item/completed 和历史读取，增量展示缓冲留给展示链路。
+
+完整协议由文档指定的 Codex 0.172.0 官方命令生成，并包含 experimental 字段：
+
+```sh
+node scripts/generate-codex-protocol.mjs
+```
+
+脚本执行 `codex app-server generate-json-schema --experimental` 和 `generate-ts --experimental`，版本固定为 `@openai/codex@0.172.0`。`../src/codex/protocol` 保存完整 schema bundle（含 v2），`../src/codex/protocol` 保存完整 TypeScript 类型及官方导出入口，不裁剪字段，不手工修改。RpcEngine 直接引用 `../src/codex/protocol`。
+
+生成的类型参与 TypeScript 检查，保持官方输出并由 Prettier 格式化；ESLint 跳过生成目录。响应仍只在运行时校验业务实际依赖的字段，其余原始内容保留给后续领域处理；不记录任务正文。
