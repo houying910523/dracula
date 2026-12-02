@@ -26,11 +26,7 @@ export class CodexGatewayError extends Error {}
 export interface CodexEndpoint {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
-  sendFrame(
-    id: number | undefined,
-    method: string,
-    params?: Record<string, unknown>,
-  ): Promise<unknown>;
+  request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
 }
 
 class CodexStdioEndpoint implements CodexEndpoint {
@@ -43,13 +39,9 @@ class CodexStdioEndpoint implements CodexEndpoint {
 
   async disconnect(): Promise<void> {}
 
-  async sendFrame(
-    id: number | undefined,
-    method: string,
-    params?: Record<string, unknown>,
-  ): Promise<unknown> {
+  async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
     return new Promise((resolve) => {
-      resolve({} as unknown);
+      resolve({} as T);
     });
   }
 }
@@ -103,7 +95,7 @@ class CodexWebsocketEndpoint implements CodexEndpoint {
           version: '0.1.0',
         },
       });
-      await this.sendFrame(undefined, 'initialized');
+      await this.sendMessage(undefined, 'initialized');
       if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
         throw new CodexGatewayError('Codex WebSocket closed during initialization');
       }
@@ -137,25 +129,20 @@ class CodexWebsocketEndpoint implements CodexEndpoint {
     await this.connecting?.catch(() => {});
   }
 
-  async send<T = unknown>(
-    method: string,
-    params: Record<string, unknown>,
-    responseId?: number,
-  ): Promise<T> {
+  async request<T = unknown>(method: string, params: Record<string, unknown>): Promise<T> {
     await this.connect();
-    return this.request<T>(method, params, responseId);
+    return this.requestForResponse<T>(method, params);
   }
 
-  private request<T = unknown>(
+  private async requestForResponse<T = unknown>(
     method: string,
     params: Record<string, unknown>,
-    responseId?: number,
   ): Promise<T> {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       throw new CodexGatewayError('Codex WebSocket is not connected');
     }
-    const id = responseId ?? this.nextId++;
+    const id = this.nextId++;
 
     return new Promise<T>((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -170,7 +157,7 @@ class CodexWebsocketEndpoint implements CodexEndpoint {
         method,
         timeout,
       });
-      this.sendFrame(id, method, params).catch((error) => {
+      this.sendMessage(id, method, params).catch((error) => {
         clearTimeout(timeout);
         this.pendingRequests.delete(id);
         reject(error);
@@ -178,7 +165,7 @@ class CodexWebsocketEndpoint implements CodexEndpoint {
     });
   }
 
-  async sendFrame(
+  private async sendMessage(
     id: number | undefined,
     method: string,
     params?: Record<string, unknown>,

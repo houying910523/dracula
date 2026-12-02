@@ -24,6 +24,11 @@ export class CodexRpcEngine {
 
   onMessage(msg: string): void {}
 
+  async listThread(): Promise<ThreadReference[]> {
+    // this.codexEndpoint.sendFrame()
+    throw new Error('CodexRpcEngine.listThread is not implemented');
+  }
+
   async startThread(cwd: string): Promise<ThreadReference> {
     throw new Error('CodexRpcEngine.startThread is not implemented');
   }

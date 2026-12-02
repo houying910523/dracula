@@ -218,13 +218,13 @@ void test('failure to send initialized rejects connect and clears readiness', as
   const { engine, endpoint } = await server(t, (ws, request) => {
     ws.send(JSON.stringify({ id: request.id, result: {} }));
   });
-  const sendFrame = endpoint.sendFrame.bind(endpoint);
+  const sendFrame = endpoint.request.bind(endpoint);
   t.mock.method(
     endpoint,
-    'sendFrame',
+    'request',
     (id: number | undefined, method: string, params?: Record<string, unknown>) => {
       if (method === 'initialized') return Promise.reject(new Error('notification write failed'));
-      return sendFrame(id, method, params);
+      return sendFrame(method, params);
     },
   );
   await assert.rejects(within(engine.connect()), /notification write failed/);
