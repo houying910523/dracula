@@ -1,8 +1,10 @@
 {
-  "ownerOpenId": "ou_owner",
-  "botOpenId": "ou_bot",
-  "defaultWorkspace": "/absolute/path/assistant",
-  "projects": {
-    "dracula": "/absolute/path/dracula"
-  }
+  "defaultWorkspace": "/Users/bytedance",
+  "projects": [
+    {
+      "name": "dracula",
+      "workspace": "/Users/bytedance/git/self/dracula-feat/event-dispatcher"
+    }
+  ],
+  "codexTransport": "websocket"
 }

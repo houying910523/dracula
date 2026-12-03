@@ -59,7 +59,11 @@ Endpoint 只管理连接、报文分帧、`sendFrame` 收发和 WebSocket 重连
 - 构造器第二个参数接收同步事件回调，例如 `event => dispatcher.dispatch(event)`。Codex 主动发送的关键通知和反向请求通过 Endpoint 的 `onFrame` 按接收顺序进入该回调；客户端请求的响应和超时只完成对应 Promise，不重复派发事件，是否使用 `await` 不影响消息分类。后续通知可能先于调用者 Promise 回调执行。连接失效发出 `appServer.unavailable`，不宣称进程已退出。
 - Endpoint 只对连接和底层读写故障关闭连接并重连。明确的握手失败、非法协议报文由 RpcEngine 停止连接，不自动重试，需要显式 `connect()` 恢复。事件回调抛错交给构造器第三个参数 `onDispatchError(error, event)`，保留连接和其他 pending 请求；未提供错误回调时原样抛出，应用需要处理该异常，不能依赖重连补发失败事件。
 - `respond` 校验 epoch、请求是否 pending，并保留数字/字符串 ID 的区别。响应写入后不等待虚构的 ACK，也不自动重试。未适配的反向请求或未安装事件回调时返回 `-32601`，不默认批准。
-- 当前 EventDispatcher、TaskRunner 仍为独立待实现模块。此阶段分发关键控制事件，丢弃 reasoning 和逐 token delta；完整输出来自 item/completed 和历史读取，增量展示缓冲留给展示链路。
+- 当前 `src/event/event-dispatcher.ts` 已实现内存 FIFO 单消费者分发器，事件结构为
+  `{ eventType, payload }`，不区分 control event 与 notification，也不接 Store
+  持久化。TaskRunner 仍为待实现模块。此阶段 Codex 分发关键控制事件，丢弃
+  reasoning 和逐 token delta；完整输出来自 item/completed 和历史读取，增量展示缓冲
+  留给展示链路。
 
 完整协议由文档指定的 Codex 0.172.0 官方命令生成，并包含 experimental 字段：
 

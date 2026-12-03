@@ -11,9 +11,7 @@ async function client(t: TestContext, transport: 'stdio' | 'websocket') {
     codexBin: process.env.CODEX_BIN ?? 'codex',
     codexTransport: transport,
     defaultWorkspace: process.cwd(),
-    projects: {},
-    ownerOpenId: '',
-    botOpenId: '',
+    projects: [],
     larkAppId: '',
     larkAppSecret: '',
   });

@@ -62,10 +62,8 @@ if (url === 'stdio://') {
     { mode: 0o755 },
   );
   const config: Config = {
-    ownerOpenId: '',
-    botOpenId: '',
     defaultWorkspace: dir,
-    projects: {},
+    projects: [],
     larkAppId: '',
     larkAppSecret: '',
     codexBin: bin,

@@ -32,6 +32,23 @@
 
 协议 schema 与类型检查不等于真实联调通过。飞书权限、平台去重期限、客户端卡片渲染和 Codex 实际恢复行为按第 11 节验证后才能交付。
 
+### 1.1 当前代码实现状态
+
+当前代码处于分阶段实现中，以下为已落地边界，未列项仍以本文后续目标设计为准：
+
+- `src/event/types.ts` 定义统一事件形状：`XEvent = { eventType: EventType; payload: any }`。
+  `EventType` 目前覆盖输入、调度、app-server 生命周期和 Codex 协议事件。
+- `src/event/event-dispatcher.ts` 已实现内存 FIFO 单消费者分发器：`dispatch(event)` 入内存队列并返回
+  自增 `seq`，`handle(type, handler)` 每个事件类型只允许一个处理器，`start/stop/dispose`
+  管理消费生命周期。
+- 当前 EventDispatcher 不接 SQLite/Store，不做消息去重、崩溃恢复、`domain_events`
+  持久化、事务内状态变更，也不区分 control event 与 notification；这些仍是后续可靠性目标。
+- Codex 侧事件已统一为 `CodexEvent = XEvent`，由 `CodexRpcEngine` 以
+  `{ eventType, payload }` 形式分发 `codex.notification`、`codex.request` 和
+  `appServer.unavailable`。
+- `TaskRunner`、`SessionManager`、`MessageRouter`、`LarkTransport` 和 `LarkCardRenderer`
+  仍是接口/占位实现，尚未接入内存 EventDispatcher。
+
 ## 2. 模块拆分
 
 ```mermaid
@@ -72,7 +89,8 @@ flowchart LR
 | `src/worker/task-runner.ts` | 轮次执行状态机、唯一输入绑定、目录队列、补充、审批/回答、停止、恢复；没有独立事件队列 | `bindInput()`、`submitBoundInput()`、`trySendOperation()`、`approve()`、`deny()`、`answer()`、`stopRun()`、`continueRun()`、`onCodexEvent()`、`schedule()`、`recoverRuns()` |
 | `src/codex/codex-app-server.ts` | app-server 子进程生命周期、epoch、重启与进程组清理；不提供 RPC 控制方法 | `start()`、`stop()` |
 | `src/codex/codex-rpc-engine.ts` | stdio 协议、握手、RPC 请求/响应与类型化控制方法；依赖 CodexAppServer 和 EventDispatcher | `startThread()`、`resumeThread()`、`startTurn()`、`steerTurn()`、`interruptTurn()`、`readThread()`、`respond()` |
-| `../src/event/event-dispatcher.ts` | 控制事件统一入序与单消费者分发；提交后的类型化观察通知；不实现业务策略 | `dispatch()`、`handle()`、`on()`、`emit()`、`start()`、`stop()`、`dispose()` |
+| `src/event/types.ts` | 当前事件类型与统一事件载荷结构；Codex 事件复用该结构 | `EventType`、`XEvent`、`EventHandler` |
+| `src/event/event-dispatcher.ts` | 当前内存 FIFO 单消费者分发；不实现业务策略、持久化或观察通知 | `dispatch()`、`handle()`、`start()`、`stop()`、`dispose()` |
 | `src/lark/lark-card-renderer.ts` | 无状态的纯渲染模块：将传入快照转换成展示视图和卡片 JSON，完成布局、转义与内容分片 | `buildRunView(snapshot)`、`renderRun(view)`、`renderReply(view)` |
 
 不再保留职责混合的 Coordinator。SessionManager 写会话与入口绑定，TaskRunner 写运行、操作和交互记录；上述写入仅由 EventDispatcher 的单消费者调用。业务事务通过 Store 写展示快照/版本；LarkTransport 的投递 worker 写提交后的渲染与网络投递结果，LarkCardRenderer 不访问 Store。各模块通过构造参数接收依赖，不使用全局单例或从事件总线反查服务。
@@ -122,6 +140,39 @@ Endpoint 负责连接、报文分帧和收发；CodexRpcEngine 负责握手、re
 
 ### 2.5 EventDispatcher：控制分发与观察通知
 
+当前代码只实现内存版分发器，不包含本小节后半部分描述的 Store 持久化、观察通知和提交后
+I/O 意图。当前接口与语义如下：
+
+```ts
+enum EventType {
+  'input.received',
+  schedule,
+  'operation.send',
+  shutdown,
+  'appServer.ready',
+  'appServer.unavailable',
+  'appServer.exited',
+  'codex.notification',
+  'codex.request',
+}
+
+type XEvent = {
+  eventType: EventType;
+  payload: any;
+};
+
+type EventHandler = (event: XEvent & { seq: number }) => void | Promise<void>;
+```
+
+- `dispatch(event)`：在进程内分配自增 `seq`，将事件追加到内存 FIFO 队列；dispatcher 已启动时唤醒消费循环。
+- `handle(type, handler)`：每个 `EventType` 只能注册一个处理器，重复注册直接报错；返回取消注册函数。
+- `start()`：幂等开启消费循环；同一时间只执行一个 handler。
+- `stop()`：停止继续消费并等待当前 handler 完成；不清空队列。
+- `dispose()`：停止消费，清空队列和 handler。
+- handler 缺失或抛错时停止消费；当前不自动跳过坏事件，也不写入失败状态。
+
+以下为后续可靠性目标设计，尚未在当前代码中落地。
+
 同一组件内部区分两条路径，使用不同的类型表，避免把会改变运行状态的事件误当成普通广播：
 
 | 路径 | 接口与处理方式 | 处理方 |
@@ -149,6 +200,9 @@ app-server 生命周期控制事件统一由 TaskRunner 的处理器承接，必
 `start/stop` 管理内部消费者，`dispose` 释放处理器和观察订阅。停止接收新输入后仍须排空停止所需的控制事件，再结束消费循环；app-server 重启不重复注册。内部唤醒是实现细节，不对外暴露一个队列事件或队列对象。
 
 ### 2.6 EventDispatcher 内部有序分发：排序与绑定点
+
+当前代码仅保证单进程内存队列的 FIFO 顺序。下列基于 `domain_events.seq`、`inbox` 绑定、
+Store 事务和恢复状态的规则是后续持久化实现目标，尚未落地。
 
 - `domain_events.seq` 是服务观察顺序的唯一依据。飞书回调在一个同步短事务中追加 inbox 与 `input.received`，并填写 inbox.arrival_event_seq 后 ACK；Codex stdout 解析器和其他控制事件源在完成解析时同步追加。期间不能先 await 再入序。
 - dispatch 输入事件时由 Store.appendInput 在同事务内先按 tenant/message 唯一键判断重复；重复投递返回既有记录，不再追加控制事件。不能为同一 inbox 行建立第二个输入应用事件。
@@ -187,7 +241,9 @@ type RunView = {
 };
 ```
 
-跨模块只传必要值，不把飞书 SDK Client 或完整 Codex 原始通知传给渲染函数。`src/codex/types.ts` 定义项目需要的事件联合类型，由 CodexAppServer 发布生命周期事件、CodexRpcEngine 发布协议事件；未知通知记录 method，不记录原始正文。
+跨模块只传必要值，不把飞书 SDK Client 或完整 Codex 原始通知传给渲染函数。当前
+`src/codex/types.ts` 直接复用 `src/event/types.ts` 的 `XEvent` 作为 `CodexEvent`；
+CodexRpcEngine 发布的协议事件载荷放在 `payload` 中。未知通知记录 method，不记录原始正文。
 
 业务处理器以 EventDispatcher 的顺序执行短状态转换，不等待整轮任务或 RPC 响应；只有入口元数据准备允许 §2.6 的有界等待。网络操作在事务提交后启动，完成后重新入序。这样审批和 `/stop` 不会排在模型长任务之后。
 
@@ -646,12 +702,8 @@ patch 超时不并发发送下一版；先 get 核对卡片中的版本标记。
 
 ```json
 {
-  "ownerOpenId": "ou_owner",
-  "botOpenId": "ou_bot",
   "defaultWorkspace": "/absolute/path/assistant",
-  "projects": {
-    "dracula": "/absolute/path/dracula"
-  }
+  "projects": [{ "name": "dracula", "workspace": "/absolute/path/dracula" }]
 }
 ```
 
