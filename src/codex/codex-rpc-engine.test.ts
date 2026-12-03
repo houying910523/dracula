@@ -33,7 +33,10 @@ async function within<T>(promise: Promise<T>, milliseconds = 1000): Promise<T> {
 }
 
 function client(t: TestContext, url: string) {
-  const engine = new CodexRpcEngine(() => ({ kind: 'websocket', url, serverEpoch: 'test' }));
+  const engine = new CodexRpcEngine(
+    () => ({ kind: 'websocket', url, serverEpoch: 'test' }),
+    (_: CodexEvent) => {},
+  );
   t.after(() => engine.disconnect());
   return { engine };
 }
@@ -126,6 +129,7 @@ void test('initialize error rejects connect, closes the socket, and permits a fr
     messages.some((message) => message.method === 'initialized'),
     false,
   );
+  assert.equal(endpointState(engine).reconnectTimer, undefined);
   rejectInitialize = false;
   await within(engine.connect());
   assert.equal(engine.isConnected(), true);
@@ -250,6 +254,52 @@ void test('RpcEngine repeats the handshake after Endpoint reconnects', async (t)
   assert.equal(connections(), 2);
   assert.equal(initialized, 2);
 });
+
+void test('a rejected handshake during automatic reconnect stops further retries', async (t) => {
+  let attempts = 0;
+  const { engine, connections } = await server(t, (ws, request) => {
+    if (request.method === 'initialize') {
+      ws.send(
+        JSON.stringify(
+          ++attempts === 1
+            ? { id: request.id, result: {} }
+            : { id: request.id, error: { code: -32600, message: 'initialize denied' } },
+        ),
+      );
+    } else if (request.method === 'initialized') {
+      ws.close();
+    }
+  });
+  let onRejected!: () => void;
+  const rejected = new Promise<void>((resolve) => {
+    onRejected = resolve;
+  });
+  const onClose = engine.onClose.bind(engine);
+  t.mock.method(engine, 'onClose', (error: Error) => {
+    onClose(error);
+    if (error.message.includes('initialize denied')) onRejected();
+  });
+  await within(engine.connect());
+  await within(rejected, 4500);
+  await delay(0);
+  assert.equal(engine.isConnected(), false);
+  assert.equal(endpointState(engine).reconnectTimer, undefined);
+  assert.equal(connections(), 2);
+});
+
+for (const frame of ['{', JSON.stringify({ method: 'serverRequest/resolved', params: {} })]) {
+  void test(`protocol failure ${frame} rejects pending RPCs and stops automatic reconnect`, async (t) => {
+    const { engine } = await server(t, (ws, request) => {
+      if (request.method === 'initialize') ws.send(JSON.stringify({ id: request.id, result: {} }));
+      else if (request.id !== undefined) ws.send(frame);
+    });
+    await within(engine.connect());
+    await assert.rejects(within(engine.request('thread/read')), /Invalid Codex/);
+    assert.equal(engine.isConnected(), false);
+    assert.equal(endpointState(engine).reconnectTimer, undefined);
+    await assert.rejects(engine.request('thread/read'), /not connected/);
+  });
+}
 
 function stdioClient(t: TestContext) {
   let config: CodexStdioEndpointConfig;

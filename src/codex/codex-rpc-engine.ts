@@ -33,6 +33,7 @@ import {
   notificationSchema,
   parse,
   requestSchema,
+  rpcMessageSchema,
   threadSchema,
   turnSchema,
 } from './schema';
@@ -79,7 +80,7 @@ export class CodexRpcEngine {
 
   constructor(
     private readonly endpointConfig: () => CodexEndpointConfig,
-    private readonly dispatch?: (event: CodexEvent) => void,
+    private readonly dispatch: (event: CodexEvent) => void,
   ) {}
 
   private endpoint(): CodexEndpoint {
@@ -157,6 +158,13 @@ export class CodexRpcEngine {
       this.initialized = true;
     } catch (error) {
       this.clearRequests(new CodexGatewayError('Codex initialization failed'));
+      if (endpoint.isConnected()) {
+        this.stopEndpoint(
+          error instanceof Error
+            ? error
+            : new CodexProtocolError('Codex initialization failed', { cause: error }),
+        );
+      }
       throw error;
     }
   }
@@ -191,45 +199,30 @@ export class CodexRpcEngine {
   }
 
   private handleMessage(frame: string): void {
-    let payload: Record<string, unknown>;
+    let payload: z.infer<typeof rpcMessageSchema>;
     try {
-      const value: unknown = JSON.parse(frame);
-      payload = value as Record<string, unknown>;
+      payload = parse(rpcMessageSchema, JSON.parse(frame), 'RPC frame');
     } catch (cause) {
-      throw new CodexProtocolError('Invalid Codex RPC frame', { cause });
-    }
-    if (!('method' in payload)) {
-      this.handleClientResponse(payload);
+      this.stopEndpoint(new CodexProtocolError('Invalid Codex RPC frame', { cause }));
       return;
     }
-    try {
-      const message = parse(
-        z.object({
-          id: idSchema.optional(),
-          method: z.string(),
-          params: z.unknown(),
-        }),
-        payload,
-        'event',
-      );
-      if (message.id !== undefined) {
-        this.handleServerRequest(message.id, message.method, message.params);
-      } else {
-        this.handleNotification(message.method, message.params);
-      }
-    } catch (cause) {
-      throw new CodexProtocolError('Codex event dispatch failed', { cause });
+    if (payload.method === undefined) {
+      this.handleClientResponse(payload);
+    } else if (payload.id !== undefined) {
+      this.handleServerRequest(payload.id, payload.method, payload.params);
+    } else {
+      this.handleNotification(payload.method, payload.params);
     }
   }
 
-  private handleClientResponse(payload: Record<string, unknown>): void {
+  private handleClientResponse(payload: z.infer<typeof rpcMessageSchema>): void {
     if (typeof payload.id !== 'number') return;
     const pending = this.pendingRequests.get(payload.id);
     if (!pending) return;
     clearTimeout(pending.timeout);
     this.pendingRequests.delete(payload.id);
-    if ('error' in payload) {
-      const error = payload.error as { code: number; message: string };
+    if (payload.error !== undefined) {
+      const error = payload.error;
       pending.reject(
         new CodexProtocolError(
           `Codex request failed: ${pending.method} (${error.code}): ${error.message}`,
@@ -239,6 +232,14 @@ export class CodexRpcEngine {
     } else {
       pending.resolve(payload.result);
     }
+  }
+
+  private stopEndpoint(error: Error): void {
+    this.disconnected = true;
+    void this.codexEndpoint?.disconnect().catch((cause: unknown) => {
+      this.logger.error({ error: cause }, 'Failed to close Codex connection');
+    });
+    this.onClose(error);
   }
 
   private clearRequests(error: Error): void {
@@ -279,7 +280,7 @@ export class CodexRpcEngine {
     const serverEpoch = this.serverEpoch;
     if (!endpoint || !serverEpoch || this.disconnected) return;
     const method = requestSchema.safeParse(methodName);
-    if (!method.success || !this.dispatch) {
+    if (!method.success) {
       this.logger.warn({ method: methodName, serverEpoch }, 'Unsupported Codex server request');
       void endpoint
         .sendFrame(
@@ -319,10 +320,18 @@ export class CodexRpcEngine {
       return;
     }
     if (method.data === 'serverRequest/resolved') {
-      const resolved = parse(z.object({ requestId: idSchema }), params, method.data);
-      this.pendingServerRequests.delete(resolved.requestId);
+      const resolved = z.object({ requestId: idSchema }).safeParse(params);
+      if (!resolved.success) {
+        this.stopEndpoint(
+          new CodexProtocolError('Invalid Codex payload: serverRequest/resolved', {
+            cause: resolved.error,
+          }),
+        );
+        return;
+      }
+      this.pendingServerRequests.delete(resolved.data.requestId);
     }
-    this.dispatch?.({
+    this.dispatch({
       type: 'codex.notification',
       serverEpoch,
       method: method.data,
@@ -337,7 +346,7 @@ export class CodexRpcEngine {
         { serverEpoch: this.serverEpoch, reason: error.message },
         'Codex connection closed',
       );
-      this.dispatch?.({
+      this.dispatch({
         type: 'appServer.unavailable',
         serverEpoch: this.serverEpoch,
         reason: error.message,

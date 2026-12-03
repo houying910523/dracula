@@ -49,10 +49,13 @@ function client(
 
 void test('business calls require readiness without reading an unstarted app-server or sending input', async (t) => {
   let reads = 0;
-  const engine = new CodexRpcEngine(() => {
-    reads++;
-    throw new Error('not started');
-  });
+  const engine = new CodexRpcEngine(
+    () => {
+      reads++;
+      throw new Error('not started');
+    },
+    (_: CodexEvent) => {},
+  );
   t.after(() => engine.disconnect());
   assert.equal(reads, 0);
   await assert.rejects(engine.startTurn('t1', input, 'op1'), /not connected/);
@@ -389,13 +392,58 @@ void test('replayed approval requests cannot reopen a response that has already 
   assert.equal(events.length, 1);
 });
 
-void test('notification dispatch failure rejects pending RPCs and closes the connection', async (t) => {
+for (const type of ['codex.notification', 'codex.request'] as const) {
+  void test(`${type} dispatch errors reach the error callback without failing unrelated RPCs`, async (t) => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const errors: { error: unknown; event: CodexEvent }[] = [];
+    const failure = new Error('event store unavailable');
+    const engine = new CodexRpcEngine(
+      () => ({ kind: 'stdio', stdin, stdout, serverEpoch: 'epoch-1' }),
+      () => {
+        throw failure;
+      },
+    );
+    t.after(() => engine.disconnect());
+    let rpcId: RpcId | undefined;
+    stdin.on('data', (chunk: Buffer) => {
+      const frame = JSON.parse(chunk.toString()) as Frame;
+      if (frame.method === 'initialize')
+        stdout.write(JSON.stringify({ id: frame.id, result: {} }) + '\n');
+      if (frame.method === 'turn/start') rpcId = frame.id;
+    });
+    await engine.connect();
+    const pending = engine.startTurn('t1', input, 'op1');
+    const method = type === 'codex.request' ? 'item/fileChange/requestApproval' : 'turn/started';
+    const id = type === 'codex.request' ? 'approval' : undefined;
+    stdout.write(JSON.stringify({ id, method, params: { threadId: 't1' } }) + '\n');
+    assert.deepEqual(errors, [
+      {
+        error: failure,
+        event: {
+          type,
+          serverEpoch: 'epoch-1',
+          ...(id ? { rpcId: id } : {}),
+          method,
+          params: { threadId: 't1' },
+        },
+      },
+    ]);
+    assert.equal(engine.isConnected(), true);
+    stdout.write(JSON.stringify({ id: rpcId, result: { turn: { id: 'turn1' } } }) + '\n');
+    assert.deepEqual(await pending, { serverEpoch: 'epoch-1', threadId: 't1', turnId: 'turn1' });
+    if (id) await engine.respond('epoch-1', id, { decision: 'decline' });
+  });
+}
+
+void test('dispatch errors without an error callback propagate without closing the connection', async (t) => {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
+  const failure = new Error('event store unavailable');
   const engine = new CodexRpcEngine(
     () => ({ kind: 'stdio', stdin, stdout, serverEpoch: 'epoch-1' }),
-    (event) => {
-      if (event.type === 'codex.notification') throw new Error('event store unavailable');
+    () => {
+      throw failure;
     },
   );
   t.after(() => engine.disconnect());
@@ -405,10 +453,11 @@ void test('notification dispatch failure rejects pending RPCs and closes the con
       stdout.write(JSON.stringify({ id: frame.id, result: {} }) + '\n');
   });
   await engine.connect();
-  const pending = assert.rejects(engine.startTurn('t1', input, 'op1'), /event dispatch failed/);
-  stdout.write(JSON.stringify({ method: 'turn/started', params: { threadId: 't1' } }) + '\n');
-  await pending;
-  assert.equal(engine.isConnected(), false);
+  assert.throws(
+    () => stdout.write(JSON.stringify({ method: 'turn/started', params: {} }) + '\n'),
+    (error) => error === failure,
+  );
+  assert.equal(engine.isConnected(), true);
 });
 
 void test('replacing an epoch rejects old responses and ignores old stream notifications', async (t) => {

@@ -1,6 +1,7 @@
 import { CodexAppServer } from './codex/codex-app-server';
 import { CodexRpcEngine } from './codex/codex-rpc-engine';
 import type { Config } from './config';
+import type { CodexEvent } from './codex/types';
 
 export class App {
   private readonly codexAppServer: CodexAppServer;
@@ -8,7 +9,10 @@ export class App {
 
   constructor(config: Config) {
     this.codexAppServer = new CodexAppServer(config);
-    this.codexRpcEngine = new CodexRpcEngine(() => this.codexAppServer.endpoint());
+    this.codexRpcEngine = new CodexRpcEngine(
+      () => this.codexAppServer.endpoint(),
+      (_: CodexEvent) => {},
+    );
   }
 
   async start(): Promise<void> {

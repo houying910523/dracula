@@ -17,6 +17,41 @@ function stdio() {
   return { stdin, stdout, messages };
 }
 
+void test('frame callback errors propagate without closing the transport', async (t) => {
+  const { stdin, stdout } = stdio();
+  const error = new Error('consumer failed');
+  const closed: Error[] = [];
+  const endpoint = createCodexEndpoint(
+    { kind: 'stdio', stdin, stdout, serverEpoch: 'test' },
+    {
+      onFrame: () => {
+        throw error;
+      },
+      onClose: (error) => closed.push(error),
+    },
+  );
+  t.after(() => endpoint.disconnect());
+  await endpoint.connect();
+  assert.throws(
+    () => stdout.write('{}\n'),
+    (cause) => cause === error,
+  );
+  assert.equal(endpoint.isConnected(), true);
+  assert.deepEqual(closed, []);
+});
+
+void test('open callback errors reject connect without being treated as transport failures', async (t) => {
+  const { stdin, stdout } = stdio();
+  const error = new Error('initialization failed');
+  const endpoint = createCodexEndpoint(
+    { kind: 'stdio', stdin, stdout, serverEpoch: 'test' },
+    { onOpen: () => Promise.reject(error), onFrame: () => {}, onClose: () => {} },
+  );
+  t.after(() => endpoint.disconnect());
+  await assert.rejects(endpoint.connect(), (cause) => cause === error);
+  assert.equal(endpoint.isConnected(), true);
+});
+
 void test('Endpoint connects without a handshake and sends and forwards raw frames', async () => {
   const { stdin, stdout, messages } = stdio();
   const frames: string[] = [];

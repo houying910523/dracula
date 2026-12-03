@@ -4,6 +4,7 @@ import { test, type TestContext } from 'node:test';
 import { CodexAppServer } from './codex-app-server';
 import { CodexProtocolError, createCodexEndpoint } from './codex-endpoint';
 import { CodexRpcEngine } from './codex-rpc-engine';
+import type { CodexEvent } from './types';
 
 async function client(t: TestContext, transport: 'stdio' | 'websocket') {
   const server = new CodexAppServer({
@@ -16,7 +17,10 @@ async function client(t: TestContext, transport: 'stdio' | 'websocket') {
     larkAppId: '',
     larkAppSecret: '',
   });
-  const engine = new CodexRpcEngine(() => server.endpoint());
+  const engine = new CodexRpcEngine(
+    () => server.endpoint(),
+    (_: CodexEvent) => {},
+  );
   t.after(async () => {
     try {
       await engine.disconnect();

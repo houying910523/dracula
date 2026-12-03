@@ -50,6 +50,7 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
         this.scheduleReconnect();
         throw error;
       })
+      .then(() => this.callback.onOpen?.())
       .finally(() => {
         this.connecting = undefined;
       });
@@ -60,8 +61,6 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
     await this.openTransport();
     if (!this.active) throw new CodexGatewayError('Codex connection closed');
     this.connected = true;
-    await this.callback.onOpen?.();
-    if (!this.active) throw new CodexGatewayError('Codex connection closed');
   }
 
   async disconnect(): Promise<void> {
@@ -79,25 +78,24 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
 
   async sendFrame(frame: string): Promise<void> {
     if (!this.connected) throw new CodexGatewayError('Codex is not connected');
-    await this.writeFrame(frame);
+    try {
+      await this.writeFrame(frame);
+    } catch (cause) {
+      this.handleClose(cause instanceof Error ? cause : new Error('Codex write failed', { cause }));
+      throw cause;
+    }
   }
 
   protected readonly handleMessage = (frame: string): void => {
-    try {
-      this.callback.onFrame(frame);
-    } catch (cause) {
-      this.handleClose(
-        cause instanceof Error ? cause : new Error('Codex frame dispatch failed', { cause }),
-      );
-    }
+    this.callback.onFrame(frame);
   };
 
   protected readonly handleClose = (error: Error): void => {
     if (!this.active) return;
     this.clearConnection();
     void this.closeTransport();
-    this.callback.onClose(error);
     this.scheduleReconnect();
+    this.callback.onClose(error);
   };
 
   private clearConnection(): void {
@@ -111,7 +109,6 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
       this.reconnectTimer = undefined;
       void this.connect().catch((error: unknown) => {
         this.logger.error({ error }, 'Failed to reconnect Codex WebSocket');
-        this.scheduleReconnect();
       });
     }, 3_000);
   }

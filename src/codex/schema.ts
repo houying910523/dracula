@@ -19,6 +19,18 @@ const requestSchema = z.enum([
   'mcpServer/elicitation/request',
 ]);
 const idSchema = z.union([z.string(), z.number().int()]);
+const rpcMessageSchema = z
+  .looseObject({
+    id: idSchema.optional(),
+    method: z.string().optional(),
+    params: z.unknown().optional(),
+    error: z.object({ code: z.number(), message: z.string() }).optional(),
+  })
+  .refine(
+    (message) =>
+      message.method !== undefined ||
+      (message.id !== undefined && 'result' in message !== 'error' in message),
+  );
 const threadSchema = z.looseObject({ id: z.string().min(1), cwd: z.string().min(1) });
 const turnSchema = z.looseObject({
   id: z.string().min(1),
@@ -37,6 +49,7 @@ export {
   notificationSchema,
   requestSchema,
   idSchema,
+  rpcMessageSchema,
   threadSchema,
   turnSchema,
   cursorSchema,
