@@ -6,7 +6,6 @@ import type {
   CodexStdioEndpointConfig,
   CodexWebsocketEndpointConfig,
   EndpointCallback,
-  RpcId,
 } from './types';
 
 export class CodexProtocolError extends Error {}
@@ -16,26 +15,15 @@ export interface CodexEndpoint {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   isConnected(): boolean;
-  request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
-  respond(requestId: RpcId, result: unknown): Promise<void>;
-  respondError(requestId: RpcId, error: { code: number; message: string }): Promise<void>;
+  sendFrame(frame: string): Promise<void>;
 }
-
-type PendingRequest = {
-  resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
-  method: string;
-  timeout: NodeJS.Timeout;
-};
 
 abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
   protected abstract readonly kind: CodexEndpointConfig['kind'];
-  private nextId = 1;
   private active = false;
   private connected = false;
   private connecting?: Promise<void>;
   private intentionallyClosed = false;
-  private readonly pendingRequests = new Map<number, PendingRequest>();
   private reconnectTimer?: NodeJS.Timeout;
   private readonly logger = pino({ level: 'info' });
 
@@ -55,9 +43,9 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.active = true;
-    this.connecting = this.initialize()
+    this.connecting = this.openConnection()
       .catch(async (error: unknown) => {
-        this.clearConnection(new CodexGatewayError('Codex initialization failed'));
+        this.clearConnection();
         await this.closeTransport();
         this.scheduleReconnect();
         throw error;
@@ -68,30 +56,19 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
     return this.connecting;
   }
 
-  private async initialize(): Promise<void> {
+  private async openConnection(): Promise<void> {
     await this.openTransport();
     if (!this.active) throw new CodexGatewayError('Codex connection closed');
-    await this.requestForResponse('initialize', {
-      clientInfo: {
-        name: 'dracula',
-        version: '0.1.0',
-      },
-      capabilities: {
-        experimentalApi: true,
-        requiredHumanApproval: true,
-        requestAttestation: false,
-      },
-    });
-    await this.writeFrame(JSON.stringify({ method: 'initialized' }));
-    if (!this.active) throw new CodexGatewayError('Codex connection closed');
     this.connected = true;
+    await this.callback.onOpen?.();
+    if (!this.active) throw new CodexGatewayError('Codex connection closed');
   }
 
   async disconnect(): Promise<void> {
     this.intentionallyClosed = true;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
-    this.clearConnection(new CodexGatewayError('Codex connection closed'));
+    this.clearConnection();
     await this.closeTransport();
     await this.connecting?.catch(() => {});
   }
@@ -100,141 +77,32 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
     return this.connected;
   }
 
-  async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
-    if (this.intentionallyClosed) throw new CodexGatewayError('Codex is not connected');
-    if (!this.connected) await this.connect();
-    return this.requestForResponse<T>(method, params);
-  }
-
-  async respond(requestId: RpcId, result: unknown): Promise<void> {
+  async sendFrame(frame: string): Promise<void> {
     if (!this.connected) throw new CodexGatewayError('Codex is not connected');
-    await this.writeFrame(JSON.stringify({ id: requestId, result }));
-  }
-
-  async respondError(requestId: RpcId, error: { code: number; message: string }): Promise<void> {
-    if (!this.connected) throw new CodexGatewayError('Codex is not connected');
-    await this.writeFrame(JSON.stringify({ id: requestId, error }));
-  }
-
-  private async requestForResponse<T>(
-    method: string,
-    params?: Record<string, unknown>,
-  ): Promise<T> {
-    if (!this.active) throw new CodexGatewayError('Codex is not connected');
-    const id = this.nextId++;
-    const frame = JSON.stringify({ id, method, params });
-    return new Promise<T>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.pendingRequests.delete(id);
-        reject(new CodexProtocolError(`Codex request timed out: ${method}`));
-        this.callback.onTimeout?.(id, method);
-      }, 30_000);
-      this.pendingRequests.set(id, {
-        resolve: (value) => resolve(value as T),
-        reject,
-        method,
-        timeout,
-      });
-      this.writeFrame(frame).catch((error: unknown) => {
-        clearTimeout(timeout);
-        this.pendingRequests.delete(id);
-        reject(error);
-      });
-    });
+    await this.writeFrame(frame);
   }
 
   protected readonly handleMessage = (frame: string): void => {
-    let payload: Record<string, unknown>;
     try {
-      const value: unknown = JSON.parse(frame);
-      if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('Expected an RPC object');
-      }
-      payload = value as Record<string, unknown>;
-      if ('method' in payload) {
-        if (
-          typeof payload.method !== 'string' ||
-          ('id' in payload && typeof payload.id !== 'number' && typeof payload.id !== 'string')
-        ) {
-          throw new Error('Invalid RPC method or id');
-        }
-      } else if (
-        (typeof payload.id !== 'number' && typeof payload.id !== 'string') ||
-        'result' in payload === 'error' in payload
-      ) {
-        throw new Error('Invalid RPC response');
-      }
-      if ('error' in payload) {
-        const error = payload.error;
-        if (
-          !error ||
-          typeof error !== 'object' ||
-          !('code' in error) ||
-          typeof error.code !== 'number' ||
-          !('message' in error) ||
-          typeof error.message !== 'string'
-        ) {
-          throw new Error('Invalid RPC error');
-        }
-      }
+      this.callback.onFrame(frame);
     } catch (cause) {
-      this.handleClose(new CodexProtocolError('Invalid Codex RPC frame', { cause }));
-      return;
-    }
-    if ('method' in payload) {
-      try {
-        this.callback.onFrame(frame);
-      } catch (cause) {
-        this.handleClose(new CodexProtocolError('Codex event dispatch failed', { cause }));
-      }
-      return;
-    }
-    if (typeof payload.id !== 'number') return;
-    const pending = this.pendingRequests.get(payload.id);
-    if (!pending) return;
-    clearTimeout(pending.timeout);
-    this.pendingRequests.delete(payload.id);
-    const outcome =
-      'error' in payload
-        ? { ok: false as const, error: payload.error as { code: number; message: string } }
-        : { ok: true as const, result: payload.result };
-    try {
-      this.callback.onResponse?.(payload.id, pending.method, outcome);
-    } catch (cause) {
-      const error = new CodexProtocolError('Codex response dispatch failed', { cause });
-      pending.reject(error);
-      this.handleClose(error);
-      return;
-    }
-    if ('error' in payload) {
-      const error = payload.error as { code: number; message: string };
-      pending.reject(
-        new CodexProtocolError(
-          `Codex request failed: ${pending.method} (${error.code}): ${error.message}`,
-          { cause: error },
-        ),
+      this.handleClose(
+        cause instanceof Error ? cause : new Error('Codex frame dispatch failed', { cause }),
       );
-    } else {
-      pending.resolve(payload.result);
     }
   };
 
   protected readonly handleClose = (error: Error): void => {
     if (!this.active) return;
-    this.clearConnection(error);
+    this.clearConnection();
     void this.closeTransport();
     this.callback.onClose(error);
     this.scheduleReconnect();
   };
 
-  private clearConnection(error: Error): void {
+  private clearConnection(): void {
     this.active = false;
     this.connected = false;
-    for (const pending of this.pendingRequests.values()) {
-      clearTimeout(pending.timeout);
-      pending.reject(error);
-    }
-    this.pendingRequests.clear();
   }
 
   private scheduleReconnect(): void {

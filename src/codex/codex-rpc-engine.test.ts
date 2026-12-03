@@ -5,18 +5,16 @@ import { PassThrough, type Duplex } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { CodexStdioEndpointConfig } from './types';
-import { CodexProtocolError, createCodexEndpoint, type CodexEndpoint } from './codex-endpoint';
+import type { CodexEvent, CodexStdioEndpointConfig } from './types';
+import { CodexProtocolError, type CodexEndpoint } from './codex-endpoint';
 import { CodexRpcEngine } from './codex-rpc-engine';
 
 type Request = { id?: number; method: string };
 
 function endpointState(engine: CodexRpcEngine) {
   return engine['codexEndpoint'] as CodexEndpoint & {
-    pendingRequests: ReadonlyMap<number, unknown>;
     reconnectTimer?: NodeJS.Timeout;
     ws?: WebSocket;
-    writeFrame(frame: string): Promise<void>;
   };
 }
 
@@ -151,7 +149,7 @@ void test('RPC errors reject the matching request without breaking a ready conne
     /thread\/read.*-32602.*invalid thread/,
   );
   assert.equal(engine.isConnected(), true);
-  assert.equal(endpointState(engine).pendingRequests.size, 0);
+  assert.equal(engine['pendingRequests'].size, 0);
 });
 
 void test('concurrent connects and sends share the full handshake and send initialized first', async (t) => {
@@ -195,7 +193,7 @@ void test('a socket closing during initialize rejects connect and clears pending
   const { engine } = await server(t, (ws) => ws.close());
   await assert.rejects(within(engine.connect()), /closed/i);
   assert.equal(engine.isConnected(), false);
-  assert.equal(endpointState(engine).pendingRequests.size, 0);
+  assert.equal(engine['pendingRequests'].size, 0);
 });
 
 void test('disconnect during initialize rejects connect and cancels reconnect', async (t) => {
@@ -209,7 +207,7 @@ void test('disconnect during initialize rejects connect and cancels reconnect', 
   await within(engine.disconnect());
   await connecting;
   assert.equal(engine.isConnected(), false);
-  assert.equal(endpointState(engine).pendingRequests.size, 0);
+  assert.equal(engine['pendingRequests'].size, 0);
   assert.equal(endpointState(engine).reconnectTimer, undefined);
 });
 
@@ -220,8 +218,8 @@ void test('failure to send initialized rejects connect and clears readiness', as
   const connecting = engine.connect();
   const endpoint = endpointState(engine);
   assert.ok(endpoint);
-  const writeFrame = endpoint.writeFrame.bind(endpoint);
-  t.mock.method(endpoint, 'writeFrame', (frame: string) => {
+  const writeFrame = endpoint.sendFrame.bind(endpoint);
+  t.mock.method(endpoint, 'sendFrame', (frame: string) => {
     if (JSON.parse(frame).method === 'initialized') {
       return Promise.reject(new Error('notification write failed'));
     }
@@ -232,13 +230,13 @@ void test('failure to send initialized rejects connect and clears readiness', as
   assert.equal(endpointState(engine).ws, undefined);
 });
 
-void test('WebSocket Endpoint reconnects and repeats the handshake without RpcEngine involvement', async (t) => {
+void test('RpcEngine repeats the handshake after Endpoint reconnects', async (t) => {
   let onReconnected!: () => void;
   const reconnected = new Promise<void>((resolve) => {
     onReconnected = resolve;
   });
   let initialized = 0;
-  const { url, connections } = await server(t, (ws, request) => {
+  const { engine, connections } = await server(t, (ws, request) => {
     if (request.method === 'initialize') {
       ws.send(JSON.stringify({ id: request.id, result: {} }));
     } else if (request.method === 'initialized') {
@@ -246,26 +244,21 @@ void test('WebSocket Endpoint reconnects and repeats the handshake without RpcEn
       else onReconnected();
     }
   });
-  const closed: Error[] = [];
-  const endpoint = createCodexEndpoint(
-    { kind: 'websocket', url, serverEpoch: 'test' },
-    {
-      onFrame: () => {},
-      onClose: (error) => closed.push(error),
-    },
-  );
-  t.after(() => endpoint.disconnect());
-  await within(endpoint.connect());
+  await within(engine.connect());
   await within(reconnected, 4500);
-  assert.equal(endpoint.isConnected(), true);
+  assert.equal(engine.isConnected(), true);
   assert.equal(connections(), 2);
-  assert.equal(closed.length, 1);
+  assert.equal(initialized, 2);
 });
 
 function stdioClient(t: TestContext) {
   let config: CodexStdioEndpointConfig;
   const messages: Request[] = [];
-  const engine = new CodexRpcEngine(() => config);
+  const events: CodexEvent[] = [];
+  const engine = new CodexRpcEngine(
+    () => config,
+    (event) => events.push(event),
+  );
   t.after(() => engine.disconnect());
   const replaceStreams = () => {
     const stdin = new PassThrough();
@@ -280,26 +273,35 @@ function stdioClient(t: TestContext) {
     });
     return { stdin, stdout };
   };
-  return { engine, messages, replaceStreams, ...replaceStreams() };
+  return { engine, messages, events, replaceStreams, ...replaceStreams() };
 }
 
 void test('stdio matches out-of-order responses and keeps server requests separate from replies', async (t) => {
-  const { engine, messages, stdout } = stdioClient(t);
-  const incoming: string[] = [];
-  t.mock.method(engine, 'onMessage', (frame: string) => incoming.push(frame));
+  const { engine, messages, events, stdout } = stdioClient(t);
   await engine.connect();
   const first = engine.request('first');
   const second = engine.request('second');
   await delay(0);
   const [firstId, secondId] = messages.slice(-2).map((message) => message.id);
-  stdout.write(JSON.stringify({ id: firstId, method: 'approval', params: {} }) + '\n');
+  stdout.write(
+    JSON.stringify({ id: firstId, method: 'item/fileChange/requestApproval', params: {} }) + '\n',
+  );
   stdout.write(JSON.stringify({ method: 'turn/started', params: {} }) + '\n');
-  assert.equal(endpointState(engine).pendingRequests.size, 2);
+  assert.equal(engine['pendingRequests'].size, 2);
   stdout.write(JSON.stringify({ id: secondId, result: 'second result' }) + '\n');
   stdout.write(JSON.stringify({ id: firstId, result: 'first result' }) + '\n');
   assert.deepEqual(await Promise.all([first, second]), ['first result', 'second result']);
-  assert.equal(incoming.length, 2);
-  assert.equal(endpointState(engine).pendingRequests.size, 0);
+  assert.deepEqual(events, [
+    {
+      type: 'codex.request',
+      serverEpoch: '0',
+      rpcId: firstId,
+      method: 'item/fileChange/requestApproval',
+      params: {},
+    },
+    { type: 'codex.notification', serverEpoch: '0', method: 'turn/started', params: {} },
+  ]);
+  assert.equal(engine['pendingRequests'].size, 0);
 });
 
 void test('stdio EOF fails pending RPCs and connect resolves new streams after process restart', async (t) => {
@@ -310,7 +312,7 @@ void test('stdio EOF fails pending RPCs and connect resolves new streams after p
   stdout.end();
   await pending;
   assert.equal(engine.isConnected(), false);
-  assert.equal(endpointState(engine).pendingRequests.size, 0);
+  assert.equal(engine['pendingRequests'].size, 0);
   assert.equal(endpointState(engine).reconnectTimer, undefined);
   replaceStreams();
   await engine.connect();
@@ -343,11 +345,11 @@ void test('RPC timeout removes the request and a late response cannot settle a l
   const id = messages.at(-1)?.id;
   t.mock.timers.tick(30_000);
   await timeout;
-  assert.equal(endpointState(engine).pendingRequests.size, 0);
+  assert.equal(engine['pendingRequests'].size, 0);
   const next = engine.request('next');
   await delay(0);
   stdout.write(JSON.stringify({ id, result: 'late' }) + '\n');
-  assert.equal(endpointState(engine).pendingRequests.size, 1);
+  assert.equal(engine['pendingRequests'].size, 1);
   stdout.write(JSON.stringify({ id: messages.at(-1)?.id, result: 'current' }) + '\n');
   assert.equal(await next, 'current');
 });
@@ -357,7 +359,7 @@ void test('unserializable params reject before registering a pending RPC', async
   const params: Record<string, unknown> = {};
   params.self = params;
   await assert.rejects(engine.request('thread/read', params), /circular/i);
-  assert.equal(endpointState(engine).pendingRequests.size, 0);
+  assert.equal(engine['pendingRequests'].size, 0);
   assert.deepEqual(
     messages.map((message) => message.method),
     ['initialize', 'initialized'],

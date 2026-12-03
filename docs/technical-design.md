@@ -113,10 +113,10 @@ Renderer 抛出的格式化、布局或分片异常由该 worker 捕获并保存
 
 CodexAppServer 只管理 app-server 生命周期：状态为 `stopped -> starting -> ready -> stopping -> stopped`，异常时经过 `backoff` 再启动。`start()` 在 CodexRpcEngine 完成握手后 resolve，重复调用共享同一启动过程；`stop()` 幂等，取消重启定时器，完成子进程组清理后 resolve。它不提供 thread、turn 或交互响应方法。
 
-CodexRpcEngine 负责握手、分帧、stdin 写入队列、request ID、pending promise 和超时，并提供类型化控制方法。SessionManager 和 TaskRunner 依赖 CodexRpcEngine，不直接接触 CodexAppServer、ChildProcess、管道或任意 method 字符串。ready 之外的业务调用明确失败，不偷偷排队或重试执行请求。两个组件的进程通道接线由入口装配；当前代码仅声明职责和方法，传输实现留待后续完成，不增加传输插件接口。
+Endpoint 负责连接、报文分帧和收发；CodexRpcEngine 负责握手、request ID、客户端 pending promise 和超时、服务端请求状态，并提供类型化控制方法。SessionManager 和 TaskRunner 依赖 CodexRpcEngine，不直接接触 CodexAppServer、ChildProcess、管道或任意 method 字符串。ready 之外的业务调用明确失败，不偷偷排队或重试执行请求。两个组件的进程通道接线由入口装配；当前代码仅声明职责和方法，传输实现留待后续完成，不增加传输插件接口。
 
-- CodexRpcEngine 从 stdout 解析出完整关键通知、反向请求或 RPC 响应时，立即经 EventDispatcher 追加序号；不得等 promise 回调运行后才排序。RPC promise 可供调用者观察，但其回调不能写业务状态，领域处理只走已入序的事件。
-- thread 关联结果由统一消费者交给 SessionManager，turn/交互结果交给 TaskRunner；均携带 serverEpoch。反向审批由 TaskRunner 保存决定后回应，执行类出站帧遵守 §5.5 的发送前检查。
+- Codex 主动发送的完整关键通知和反向请求经 Endpoint 的 `onFrame` 交给 CodexRpcEngine，立即经 EventDispatcher 追加序号。客户端 RPC 响应和超时只 resolve/reject 对应 promise，不由 Endpoint 或 RpcEngine 重复派发事件；后续通知可能先于 promise 回调执行。
+- thread 关联结果返回 SessionManager，turn/交互结果返回 TaskRunner；均携带 serverEpoch。调用方需要改变业务状态时，将结果作为业务控制事件 dispatch，不假设它与 Codex 通知保持报文接收顺序。反向审批由 TaskRunner 保存决定后回应，执行类出站帧遵守 §5.5 的发送前检查。
 - 进程退出时 CodexRpcEngine 使该 epoch 的 pending 调用失败；CodexAppServer 先发布 unavailable，再清理残留进程，确认清理后发布 exited。清理未确认时不启动替代进程，避免两个执行实例重叠。
 - CodexAppServer 只负责恢复进程可用性；由 TaskRunner 将任务标记为待确认，SessionManager 失效 thread 载入缓存，CodexRpcEngine 绝不在进程重启后自动重发任务。
 
@@ -144,7 +144,7 @@ app-server 生命周期控制事件统一由 TaskRunner 的处理器承接，必
 
 观察监听器只同步登记工作并返回，不直接修改业务状态，也不等待网络或渲染完成；异常由包装器记录并上报，不能回滚已提交事务或阻塞控制消费。控制处理器在短事务内失败则不标记 applied，按业务/持久化错误受控处理，不静默跳过。入口元数据准备的有界等待单独定义在 §2.6，不允许把一般控制处理器写成任意长异步流程。
 
-所有可能改变会话/run 的输入、Codex 关键通知、RPC 完成、超时、调度和发送许可都走 dispatch，不能用 emit 绕过顺序。控制事件的可靠性来自 Store 和恢复规则，不宣称跨进程 exactly-once。逐 token delta 仅缓冲并定期合并，不逐片写日志。
+所有可能改变会话/run 的输入、Codex 关键通知、调用方根据 RPC 结果或超时生成的业务控制事件、调度和发送许可都走 dispatch，不能用 emit 绕过顺序。控制事件的可靠性来自 Store 和恢复规则，不宣称跨进程 exactly-once。逐 token delta 仅缓冲并定期合并，不逐片写日志。
 
 `start/stop` 管理内部消费者，`dispose` 释放处理器和观察订阅。停止接收新输入后仍须排空停止所需的控制事件，再结束消费循环；app-server 重启不重复注册。内部唤醒是实现细节，不对外暴露一个队列事件或队列对象。
 
@@ -581,7 +581,7 @@ SQL 事务中不允许 HTTP、RPC、文件读写或 `await`。先持久化意图
 
 1. 事务创建 prepared，完整保存参数及 operation_inputs，冻结这次尝试携带的消息；start 操作登记 runs.start_operation_id。
 2. 由按序入列的发送许可执行 §5.5 最后检查；取消则 cancelled，通过则 sending 并立即交给管道。
-3. RPC 响应、超时和进程退出事件先入序再应用；成功 accepted，明确未接收 rejected，结果不明 uncertain。任何迟到结果都不能清除 stop_requested 或重新绑定输入。
+3. 调用方通过 promise 接收 RPC 响应或超时，将业务结果 dispatch 后再应用；进程退出事件仍直接入序。成功 accepted，明确未接收 rejected，结果不明 uncertain。任何迟到结果都不能清除 stop_requested 或重新绑定输入。
 
 进程若在第 2 步之后、第 3 步之前崩溃，无法仅凭本地记录判断是否已执行。恢复通过 thread/turn/items 中的 ID 与 `userMessage.clientId` 核对；没有证据就保持待确认，不将超时当作未送达。
 

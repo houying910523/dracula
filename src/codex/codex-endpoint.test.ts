@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { PassThrough, Writable } from 'node:stream';
 import { test } from 'node:test';
-import { createCodexEndpoint, type CodexEndpoint } from './codex-endpoint';
+import { createCodexEndpoint } from './codex-endpoint';
 
 function stdio() {
   const stdin = new PassThrough();
@@ -17,23 +17,26 @@ function stdio() {
   return { stdin, stdout, messages };
 }
 
-void test('Endpoint.request owns connection readiness and returns the RPC result', async () => {
+void test('Endpoint connects without a handshake and sends and forwards raw frames', async () => {
   const { stdin, stdout, messages } = stdio();
+  const frames: string[] = [];
   const endpoint = createCodexEndpoint(
     { kind: 'stdio', stdin, stdout, serverEpoch: 'test' },
-    { onFrame: () => {}, onClose: () => {} },
+    { onFrame: (frame) => frames.push(frame), onClose: () => {} },
   );
   try {
-    assert.deepEqual(await endpoint.request('thread/read', { threadId: 'test' }), { ok: true });
-    assert.deepEqual(
-      messages.map((message) => message.method),
-      ['initialize', 'initialized', 'thread/read'],
-    );
+    await endpoint.connect();
+    assert.deepEqual(messages, []);
+    await endpoint.sendFrame('{"id":7,"method":"thread/read"}');
+    assert.deepEqual(messages, [{ id: 7, method: 'thread/read' }]);
+    assert.deepEqual(frames, ['{"id":7,"result":{"ok":true}}']);
+    stdout.write('not json\n');
+    assert.equal(frames.at(-1), 'not json');
     assert.equal(endpoint.isConnected(), true);
   } finally {
     await endpoint.disconnect();
   }
-  await assert.rejects(endpoint.request('thread/read'), /not connected/i);
+  await assert.rejects(endpoint.sendFrame('{}'), /not connected/i);
 });
 
 void test('stdio frames split UTF-8 and multiple lines and forwards notifications', async () => {
@@ -65,16 +68,8 @@ void test('stdio waits for the write callback and rejects blocked writes on clos
   const stdout = new PassThrough();
   const stdin = new Writable({
     highWaterMark: 1,
-    write(chunk: Buffer, _encoding, callback) {
-      const message = JSON.parse(chunk.toString()) as { id?: number; method: string };
-      if (message.method === 'initialize') {
-        stdout.write(JSON.stringify({ id: message.id, result: {} }) + '\n');
-        callback();
-      } else if (message.method === 'initialized') {
-        callback();
-      } else {
-        flush = callback;
-      }
+    write(_chunk, _encoding, callback) {
+      flush = callback;
     },
   });
   const closed: Error[] = [];
@@ -83,9 +78,8 @@ void test('stdio waits for the write callback and rejects blocked writes on clos
     { onFrame: () => {}, onClose: (error) => closed.push(error) },
   );
   await endpoint.connect();
-  const transport = endpoint as CodexEndpoint & { writeFrame(frame: string): Promise<void> };
   let sent = false;
-  const sending = transport.writeFrame('{}').then(() => {
+  const sending = endpoint.sendFrame('{}').then(() => {
     sent = true;
   });
   await Promise.resolve();
@@ -93,7 +87,7 @@ void test('stdio waits for the write callback and rejects blocked writes on clos
   flush();
   await sending;
   assert.equal(sent, true);
-  const blocked = assert.rejects(transport.writeFrame('{}'), /closed/i);
+  const blocked = assert.rejects(endpoint.sendFrame('{}'), /closed/i);
   stdout.emit('end');
   await blocked;
   assert.equal(closed.length, 1);
@@ -102,7 +96,7 @@ void test('stdio waits for the write callback and rejects blocked writes on clos
   flush();
 });
 
-void test('stdio reports handshake write errors and rejects connects on an ended stream', async () => {
+void test('stdio reports frame write errors and rejects connects on an ended stream', async () => {
   const stdin = new Writable({
     write(_chunk, _encoding, callback) {
       callback(new Error('broken pipe'));
@@ -114,7 +108,8 @@ void test('stdio reports handshake write errors and rejects connects on an ended
     { kind: 'stdio', stdin, stdout, serverEpoch: 'test' },
     { onFrame: () => {}, onClose: (error) => closed.push(error) },
   );
-  await assert.rejects(endpoint.connect(), /broken pipe/);
+  await endpoint.connect();
+  await assert.rejects(endpoint.sendFrame('{}'), /broken pipe/);
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(closed.length, 1);
   await assert.rejects(endpoint.connect(), /closed/i);

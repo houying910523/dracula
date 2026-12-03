@@ -1,12 +1,8 @@
 export type EndpointCallback = {
+  onOpen?(): Promise<void>;
   onFrame(frame: string): void;
   onClose(error: Error): void;
-  onResponse?(rpcId: RpcId, method: string, outcome: RpcOutcome): void;
-  onTimeout?(rpcId: RpcId, method: string): void;
 };
-
-export type RpcOutcome =
-  { ok: true; result: unknown } | { ok: false; error: { code: number; message: string } };
 
 export type CodexStdioEndpointConfig = {
   kind: 'stdio';
@@ -85,13 +81,6 @@ export type CodexEventMap = {
       | 'mcpServer/elicitation/request';
     params: unknown;
   };
-  'codex.rpc.completed': {
-    serverEpoch: string;
-    rpcId: RpcId;
-    method: CodexMethod;
-    outcome: RpcOutcome;
-  };
-  'codex.rpc.timeout': { serverEpoch: string; rpcId: RpcId; method: CodexMethod };
 };
 
 export type CodexEvent = {

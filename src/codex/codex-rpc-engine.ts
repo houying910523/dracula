@@ -27,49 +27,15 @@ import type {
   TurnInput,
   TurnReference,
 } from './types';
-
-const methodSchema = z.enum([
-  'thread/list',
-  'thread/start',
-  'thread/resume',
-  'thread/read',
-  'thread/turns/list',
-  'thread/items/list',
-  'turn/start',
-  'turn/steer',
-  'turn/interrupt',
-]);
-const notificationSchema = z.enum([
-  'turn/started',
-  'turn/plan/updated',
-  'item/started',
-  'item/completed',
-  'turn/completed',
-  'serverRequest/resolved',
-  'thread/status/changed',
-  'error',
-]);
-const requestSchema = z.enum([
-  'item/commandExecution/requestApproval',
-  'item/fileChange/requestApproval',
-  'item/permissions/requestApproval',
-  'item/tool/requestUserInput',
-  'mcpServer/elicitation/request',
-]);
-const idSchema = z.union([z.string(), z.number().int()]);
-const threadSchema = z.looseObject({ id: z.string().min(1), cwd: z.string().min(1) });
-const turnSchema = z.looseObject({
-  id: z.string().min(1),
-  items: z.array(z.unknown()),
-  itemsView: z.enum(['notLoaded', 'summary', 'full']),
-});
-const cursorSchema = z.string().nullable();
-
-function parse<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
-  const result = schema.safeParse(value);
-  if (!result.success) throw new CodexProtocolError(`Invalid Codex payload: ${method}`);
-  return result.data;
-}
+import {
+  cursorSchema,
+  idSchema,
+  notificationSchema,
+  parse,
+  requestSchema,
+  threadSchema,
+  turnSchema,
+} from './schema';
 
 function textInput(input: readonly TurnInput[]): UserInput[] {
   const messages = parse(
@@ -92,11 +58,21 @@ function textInput(input: readonly TurnInput[]): UserInput[] {
   }));
 }
 
+type PendingRequest = {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  method: string;
+  timeout: NodeJS.Timeout;
+};
+
 export class CodexRpcEngine {
   private codexEndpoint?: CodexEndpoint;
   private serverEpoch?: string;
   private connecting?: Promise<void>;
   private disconnected = false;
+  private initialized = false;
+  private nextId = 1;
+  private readonly pendingRequests = new Map<number, PendingRequest>();
   private readonly pendingServerRequests = new Map<RpcId, 'pending' | 'responding'>();
   private readonly steeringThreads = new Set<string>();
   private readonly logger = pino({ level: 'info' });
@@ -111,34 +87,12 @@ export class CodexRpcEngine {
     const config = this.endpointConfig();
     this.serverEpoch = config.serverEpoch;
     const endpoint = createCodexEndpoint(config, {
+      onOpen: () => this.initialize(endpoint),
       onFrame: (frame) => {
-        if (this.codexEndpoint === endpoint) this.onMessage(frame);
+        if (this.codexEndpoint === endpoint) this.handleMessage(frame);
       },
       onClose: (error) => {
         if (this.codexEndpoint === endpoint) this.onClose(error);
-      },
-      onResponse: (rpcId, method, outcome) => {
-        const parsed = methodSchema.safeParse(method);
-        if (this.codexEndpoint === endpoint && parsed.success) {
-          this.dispatch?.({
-            type: 'codex.rpc.completed',
-            serverEpoch: config.serverEpoch,
-            rpcId,
-            method: parsed.data,
-            outcome,
-          });
-        }
-      },
-      onTimeout: (rpcId, method) => {
-        const parsed = methodSchema.safeParse(method);
-        if (this.codexEndpoint === endpoint && parsed.success) {
-          this.dispatch?.({
-            type: 'codex.rpc.timeout',
-            serverEpoch: config.serverEpoch,
-            rpcId,
-            method: parsed.data,
-          });
-        }
       },
     });
     this.codexEndpoint = endpoint;
@@ -158,7 +112,7 @@ export class CodexRpcEngine {
     if (this.codexEndpoint && this.endpointConfig().serverEpoch !== this.serverEpoch) {
       const previous = this.codexEndpoint;
       this.codexEndpoint = undefined;
-      this.pendingServerRequests.clear();
+      this.clearRequests(new CodexGatewayError('Codex server epoch changed'));
       await previous.disconnect();
       if (this.disconnected) throw new CodexGatewayError('Codex connection closed');
     }
@@ -167,24 +121,140 @@ export class CodexRpcEngine {
 
   async disconnect(): Promise<void> {
     this.disconnected = true;
-    this.pendingServerRequests.clear();
+    this.clearRequests(new CodexGatewayError('Codex connection closed'));
     await this.codexEndpoint?.disconnect();
     await this.connecting?.catch(() => {});
   }
 
   isConnected(): boolean {
-    return this.codexEndpoint?.isConnected() ?? false;
+    return this.initialized && (this.codexEndpoint?.isConnected() ?? false);
   }
 
   async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
     if (this.disconnected) throw new CodexGatewayError('Codex is not connected');
-    return this.endpoint().request<T>(method, params);
+    if (!this.isConnected()) await this.connect();
+    return this.requestForResponse<T>(method, params);
+  }
+
+  private async initialize(endpoint: CodexEndpoint): Promise<void> {
+    this.initialized = false;
+    try {
+      await this.requestForResponse('initialize', {
+        clientInfo: {
+          name: 'dracula',
+          version: '0.1.0',
+        },
+        capabilities: {
+          experimentalApi: true,
+          requiredHumanApproval: true,
+          requestAttestation: false,
+        },
+      });
+      await endpoint.sendFrame(JSON.stringify({ method: 'initialized' }));
+      if (this.disconnected || this.codexEndpoint !== endpoint || !endpoint.isConnected()) {
+        throw new CodexGatewayError('Codex connection closed');
+      }
+      this.initialized = true;
+    } catch (error) {
+      this.clearRequests(new CodexGatewayError('Codex initialization failed'));
+      throw error;
+    }
+  }
+
+  private async requestForResponse<T>(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<T> {
+    const endpoint = this.codexEndpoint;
+    if (!endpoint?.isConnected() || this.disconnected) {
+      throw new CodexGatewayError('Codex is not connected');
+    }
+    const id = this.nextId++;
+    const frame = JSON.stringify({ id, method, params });
+    return new Promise<T>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.pendingRequests.delete(id);
+        reject(new CodexProtocolError(`Codex request timed out: ${method}`));
+      }, 30_000);
+      this.pendingRequests.set(id, {
+        resolve: (value) => resolve(value as T),
+        reject,
+        method,
+        timeout,
+      });
+      endpoint.sendFrame(frame).catch((error: unknown) => {
+        clearTimeout(timeout);
+        this.pendingRequests.delete(id);
+        reject(error);
+      });
+    });
+  }
+
+  private handleMessage(frame: string): void {
+    let payload: Record<string, unknown>;
+    try {
+      const value: unknown = JSON.parse(frame);
+      payload = value as Record<string, unknown>;
+    } catch (cause) {
+      throw new CodexProtocolError('Invalid Codex RPC frame', { cause });
+    }
+    if (!('method' in payload)) {
+      this.handleClientResponse(payload);
+      return;
+    }
+    try {
+      const message = parse(
+        z.object({
+          id: idSchema.optional(),
+          method: z.string(),
+          params: z.unknown(),
+        }),
+        payload,
+        'event',
+      );
+      if (message.id !== undefined) {
+        this.handleServerRequest(message.id, message.method, message.params);
+      } else {
+        this.handleNotification(message.method, message.params);
+      }
+    } catch (cause) {
+      throw new CodexProtocolError('Codex event dispatch failed', { cause });
+    }
+  }
+
+  private handleClientResponse(payload: Record<string, unknown>): void {
+    if (typeof payload.id !== 'number') return;
+    const pending = this.pendingRequests.get(payload.id);
+    if (!pending) return;
+    clearTimeout(pending.timeout);
+    this.pendingRequests.delete(payload.id);
+    if ('error' in payload) {
+      const error = payload.error as { code: number; message: string };
+      pending.reject(
+        new CodexProtocolError(
+          `Codex request failed: ${pending.method} (${error.code}): ${error.message}`,
+          { cause: error },
+        ),
+      );
+    } else {
+      pending.resolve(payload.result);
+    }
+  }
+
+  private clearRequests(error: Error): void {
+    this.initialized = false;
+    for (const pending of this.pendingRequests.values()) {
+      clearTimeout(pending.timeout);
+      pending.reject(error);
+    }
+    this.pendingRequests.clear();
+    this.pendingServerRequests.clear();
   }
 
   private ready() {
     const endpoint = this.codexEndpoint;
     const serverEpoch = this.serverEpoch;
-    if (!endpoint?.isConnected() || !serverEpoch || this.disconnected) {
+    if (!endpoint || !this.isConnected() || !serverEpoch || this.disconnected) {
       throw new CodexGatewayError('Codex is not connected');
     }
     if (this.endpointConfig().serverEpoch !== serverEpoch) {
@@ -198,78 +268,70 @@ export class CodexRpcEngine {
     if (expectedEpoch !== undefined && serverEpoch !== expectedEpoch) {
       throw new CodexGatewayError('Codex server epoch changed');
     }
-    const result = await endpoint.request(method, params);
+    const result = await this.requestForResponse(method, params);
     if (this.ready().endpoint !== endpoint)
       throw new CodexGatewayError('Codex server epoch changed');
     return { result, serverEpoch };
   }
 
-  onMessage(frame: string): void {
+  private handleServerRequest(requestId: RpcId, methodName: string, params: unknown): void {
     const endpoint = this.codexEndpoint;
     const serverEpoch = this.serverEpoch;
     if (!endpoint || !serverEpoch || this.disconnected) return;
-    const payload = parse(
-      z.object({
-        id: idSchema.optional(),
-        method: z.string(),
-        params: z.unknown(),
-      }),
-      JSON.parse(frame),
-      'event',
-    );
-    if (payload.id !== undefined) {
-      const method = requestSchema.safeParse(payload.method);
-      if (!method.success || !this.dispatch) {
-        this.logger.warn(
-          { method: payload.method, serverEpoch },
-          'Unsupported Codex server request',
+    const method = requestSchema.safeParse(methodName);
+    if (!method.success || !this.dispatch) {
+      this.logger.warn({ method: methodName, serverEpoch }, 'Unsupported Codex server request');
+      void endpoint
+        .sendFrame(
+          JSON.stringify({
+            id: requestId,
+            error: { code: -32601, message: `Unsupported server request: ${methodName}` },
+          }),
+        )
+        .catch((error: unknown) =>
+          this.logger.error({ error, serverEpoch }, 'Codex response failed'),
         );
-        void endpoint
-          .respondError(payload.id, {
-            code: -32601,
-            message: `Unsupported server request: ${payload.method}`,
-          })
-          .catch((error: unknown) =>
-            this.logger.error({ error, serverEpoch }, 'Codex response failed'),
-          );
-        return;
-      }
-      if (this.pendingServerRequests.has(payload.id)) return;
-      this.pendingServerRequests.set(payload.id, 'pending');
-      this.dispatch({
-        type: 'codex.request',
-        serverEpoch,
-        rpcId: payload.id,
-        method: method.data,
-        params: payload.params,
-      });
       return;
     }
-    const method = notificationSchema.safeParse(payload.method);
+    if (this.pendingServerRequests.has(requestId)) return;
+    this.pendingServerRequests.set(requestId, 'pending');
+    this.dispatch({
+      type: 'codex.request',
+      serverEpoch,
+      rpcId: requestId,
+      method: method.data,
+      params,
+    });
+  }
+
+  private handleNotification(methodName: string, params: unknown): void {
+    const serverEpoch = this.serverEpoch;
+    if (!this.codexEndpoint || !serverEpoch || this.disconnected) return;
+    const method = notificationSchema.safeParse(methodName);
     if (!method.success) {
       if (
-        !payload.method.includes('reasoning') &&
-        !payload.method.endsWith('delta') &&
-        !payload.method.endsWith('Delta')
+        !methodName.includes('reasoning') &&
+        !methodName.endsWith('delta') &&
+        !methodName.endsWith('Delta')
       ) {
-        this.logger.debug({ method: payload.method, serverEpoch }, 'Ignoring Codex notification');
+        this.logger.debug({ method: methodName, serverEpoch }, 'Ignoring Codex notification');
       }
       return;
     }
     if (method.data === 'serverRequest/resolved') {
-      const params = parse(z.object({ requestId: idSchema }), payload.params, method.data);
-      this.pendingServerRequests.delete(params.requestId);
+      const resolved = parse(z.object({ requestId: idSchema }), params, method.data);
+      this.pendingServerRequests.delete(resolved.requestId);
     }
     this.dispatch?.({
       type: 'codex.notification',
       serverEpoch,
       method: method.data,
-      params: payload.params,
+      params,
     });
   }
 
   onClose(error: Error): void {
-    this.pendingServerRequests.clear();
+    this.clearRequests(error);
     if (this.serverEpoch) {
       this.logger.warn(
         { serverEpoch: this.serverEpoch, reason: error.message },
@@ -446,6 +508,6 @@ export class CodexRpcEngine {
       throw new CodexProtocolError('Codex server response must have a result');
     // Consume before writing: a failed write may already have reached Codex and must not be replayed.
     this.pendingServerRequests.set(requestId, 'responding');
-    await current.endpoint.respond(requestId, response);
+    await current.endpoint.sendFrame(JSON.stringify({ id: requestId, result: response }));
   }
 }

@@ -125,12 +125,13 @@ void test('turn methods preserve ordered user input and operation IDs without ov
   assert.equal(frames.length, count);
 });
 
-void test('notifications and RPC responses dispatch synchronously in wire order before promise callbacks', async (t) => {
+void test('RPC responses resolve only the promise while notifications dispatch in wire order', async (t) => {
   const { engine, events, frames, send } = client(t);
   await engine.connect();
   let settled = false;
-  const started = engine.startTurn('thread-1', input, 'op').then(() => {
+  const started = engine.startTurn('thread-1', input, 'op').then((result) => {
     settled = true;
+    return result;
   });
   const rpcId = frames.at(-1)?.id;
   assert.equal(frames.at(-1)?.method, 'turn/start');
@@ -139,17 +140,33 @@ void test('notifications and RPC responses dispatch synchronously in wire order 
   send({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1' } } });
   assert.equal(settled, false);
   assert.deepEqual(
-    events.map((event) => event.type),
-    ['codex.notification', 'codex.rpc.completed', 'codex.notification'],
+    events,
+    ['turn/started', 'turn/completed'].map((method) => ({
+      type: 'codex.notification',
+      serverEpoch: 'epoch-1',
+      method,
+      params: { threadId: 'thread-1', turn: { id: 'turn-1' } },
+    })),
   );
-  assert.deepEqual(events[1], {
-    type: 'codex.rpc.completed',
+  assert.deepEqual(await started, {
     serverEpoch: 'epoch-1',
-    rpcId,
-    method: 'turn/start',
-    outcome: { ok: true, result: { turn: { id: 'turn-1' } } },
+    threadId: 'thread-1',
+    turnId: 'turn-1',
   });
-  await started;
+  assert.equal(events.length, 2);
+});
+
+void test('RPC errors reject only the promise without dispatching events or closing the connection', async (t) => {
+  const { engine, events, frames, send } = client(t);
+  await engine.connect();
+  const pending = assert.rejects(
+    engine.startTurn('thread-1', input, 'op'),
+    /Codex request failed: turn\/start \(-32602\): invalid input/,
+  );
+  send({ id: frames.at(-1)?.id, error: { code: -32602, message: 'invalid input' } });
+  await pending;
+  assert.deepEqual(events, []);
+  assert.equal(engine.isConnected(), true);
 });
 
 void test('reverse responses preserve numeric and string IDs and reject duplicates, resolved and stale requests', async (t) => {
@@ -202,7 +219,7 @@ void test('only one steer per thread can be in flight and rejection does not blo
   assert.equal((await next).turnId, 'turn-3');
 });
 
-void test('timeout emits once, ignores late responses and never retries an execution request', async (t) => {
+void test('timeout rejects only the promise, ignores late responses and never retries an execution request', async (t) => {
   const { engine, frames, events, send } = client(t);
   await engine.connect();
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -211,12 +228,10 @@ void test('timeout emits once, ignores late responses and never retries an execu
   t.mock.timers.tick(29_999);
   assert.deepEqual(events, []);
   t.mock.timers.tick(1);
-  assert.deepEqual(events, [
-    { type: 'codex.rpc.timeout', serverEpoch: 'epoch-1', rpcId, method: 'turn/start' },
-  ]);
   await pending;
+  assert.deepEqual(events, []);
   send({ id: rpcId, result: { turn: { id: 'late' } } });
-  assert.equal(events.length, 1);
+  assert.deepEqual(events, []);
   assert.equal(frames.filter((frame) => frame.method === 'turn/start').length, 1);
 });
 
@@ -374,22 +389,25 @@ void test('replayed approval requests cannot reopen a response that has already 
   assert.equal(events.length, 1);
 });
 
-void test('event dispatch failure rejects the matching RPC and closes the connection', async (t) => {
+void test('notification dispatch failure rejects pending RPCs and closes the connection', async (t) => {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const engine = new CodexRpcEngine(
     () => ({ kind: 'stdio', stdin, stdout, serverEpoch: 'epoch-1' }),
     (event) => {
-      if (event.type === 'codex.rpc.completed') throw new Error('event store unavailable');
+      if (event.type === 'codex.notification') throw new Error('event store unavailable');
     },
   );
   t.after(() => engine.disconnect());
   stdin.on('data', (chunk: Buffer) => {
     const frame = JSON.parse(chunk.toString()) as Frame;
-    if (frame.id !== undefined) stdout.write(JSON.stringify({ id: frame.id, result: {} }) + '\n');
+    if (frame.method === 'initialize')
+      stdout.write(JSON.stringify({ id: frame.id, result: {} }) + '\n');
   });
   await engine.connect();
-  await assert.rejects(engine.startTurn('t1', input, 'op1'), /response dispatch failed/);
+  const pending = assert.rejects(engine.startTurn('t1', input, 'op1'), /event dispatch failed/);
+  stdout.write(JSON.stringify({ method: 'turn/started', params: { threadId: 't1' } }) + '\n');
+  await pending;
   assert.equal(engine.isConnected(), false);
 });
 
