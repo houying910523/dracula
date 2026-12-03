@@ -42,8 +42,6 @@ for (const transport of ['stdio', 'websocket'] as const) {
     assert.equal(server.endpoint(), config);
     await Promise.all([engine.connect(), engine.connect()]);
 
-    const response = await engine.request<{ data: unknown[] }>('thread/list', { limit: 1 });
-    assert.ok(Array.isArray(response.data));
     const threads = await engine.listThread();
     for (const thread of threads) {
       assert.equal(thread.serverEpoch, config.serverEpoch);
@@ -61,7 +59,7 @@ for (const transport of ['stdio', 'websocket'] as const) {
     const { engine } = await client(t, transport);
     await engine.connect();
     await engine.disconnect();
-    await assert.rejects(engine.request('thread/list', { limit: 1 }), /not connected/i);
+    await assert.rejects(engine.listThread(), /not connected/i);
   });
 
   void test(`live ${transport}: Endpoint reports app-server exit through onClose`, async (t) => {

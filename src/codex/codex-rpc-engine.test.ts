@@ -18,6 +18,14 @@ function endpointState(engine: CodexRpcEngine) {
   };
 }
 
+function rawRequest<T = unknown>(
+  engine: CodexRpcEngine,
+  method: string,
+  params?: Record<string, unknown>,
+): Promise<T> {
+  return engine['requestForResponse']<T>(method, params);
+}
+
 async function within<T>(promise: Promise<T>, milliseconds = 1000): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -149,14 +157,14 @@ void test('RPC errors reject the matching request without breaking a ready conne
   });
   await within(engine.connect());
   await assert.rejects(
-    within(engine.request('thread/read', {})),
+    within(rawRequest(engine, 'thread/read', {})),
     /thread\/read.*-32602.*invalid thread/,
   );
   assert.equal(engine.isConnected(), true);
   assert.equal(engine['pendingRequests'].size, 0);
 });
 
-void test('concurrent connects and sends share the full handshake and send initialized first', async (t) => {
+void test('concurrent connects share the full handshake and send initialized first', async (t) => {
   let onInitialize!: (release: () => void) => void;
   const initialize = new Promise<() => void>((resolve) => {
     onInitialize = resolve;
@@ -164,8 +172,6 @@ void test('concurrent connects and sends share the full handshake and send initi
   const { engine, messages, connections } = await server(t, (ws, request) => {
     if (request.method === 'initialize') {
       onInitialize(() => ws.send(JSON.stringify({ id: request.id, result: {} })));
-    } else if (request.id !== undefined) {
-      ws.send(JSON.stringify({ id: request.id, result: { ok: true } }));
     }
   });
   let completed = 0;
@@ -173,7 +179,6 @@ void test('concurrent connects and sends share the full handshake and send initi
   const second = engine.connect().then(() => completed++);
   const release = await within(initialize);
   const third = engine.connect().then(() => completed++);
-  const request = engine.request('thread/read', {});
   await delay(20);
   const beforeHandshake = {
     completed,
@@ -181,15 +186,15 @@ void test('concurrent connects and sends share the full handshake and send initi
     methods: messages.map((m) => m.method),
   };
   release();
-  await within(Promise.all([first, second, third, request]));
+  await within(Promise.all([first, second, third]));
+  await delay(0);
   assert.deepEqual(beforeHandshake, { completed: 0, ready: false, methods: ['initialize'] });
   assert.equal(connections(), 1);
   assert.deepEqual(
     messages.map((m) => m.method),
-    ['initialize', 'initialized', 'thread/read'],
+    ['initialize', 'initialized'],
   );
   assert.equal(Object.hasOwn(messages[1], 'id'), false);
-  assert.deepEqual(await request, { ok: true });
   assert.equal(engine.isConnected(), true);
 });
 
@@ -294,10 +299,10 @@ for (const frame of ['{', JSON.stringify({ method: 'serverRequest/resolved', par
       else if (request.id !== undefined) ws.send(frame);
     });
     await within(engine.connect());
-    await assert.rejects(within(engine.request('thread/read')), /Invalid Codex/);
+    await assert.rejects(within(rawRequest(engine, 'thread/read')), /Invalid Codex/);
     assert.equal(engine.isConnected(), false);
     assert.equal(endpointState(engine).reconnectTimer, undefined);
-    await assert.rejects(engine.request('thread/read'), /not connected/);
+    await assert.rejects(engine.listThread(), /not connected/);
   });
 }
 
@@ -329,8 +334,8 @@ function stdioClient(t: TestContext) {
 void test('stdio matches out-of-order responses and keeps server requests separate from replies', async (t) => {
   const { engine, messages, events, stdout } = stdioClient(t);
   await engine.connect();
-  const first = engine.request('first');
-  const second = engine.request('second');
+  const first = rawRequest(engine, 'first');
+  const second = rawRequest(engine, 'second');
   await delay(0);
   const [firstId, secondId] = messages.slice(-2).map((message) => message.id);
   stdout.write(
@@ -357,7 +362,7 @@ void test('stdio matches out-of-order responses and keeps server requests separa
 void test('stdio EOF fails pending RPCs and connect resolves new streams after process restart', async (t) => {
   const { engine, messages, stdout, replaceStreams } = stdioClient(t);
   await engine.connect();
-  const pending = assert.rejects(engine.request('thread/read'), /closed/i);
+  const pending = assert.rejects(rawRequest(engine, 'thread/read'), /closed/i);
   await delay(0);
   stdout.end();
   await pending;
@@ -377,7 +382,7 @@ for (const frame of ['{', 'null', '{"id":2}', '{"id":2,"error":null}']) {
   void test(`invalid RPC frame ${frame} closes stdio and rejects pending RPCs`, async (t) => {
     const { engine, stdout } = stdioClient(t);
     await engine.connect();
-    const pending = assert.rejects(engine.request('thread/read'), /Invalid Codex RPC frame/);
+    const pending = assert.rejects(rawRequest(engine, 'thread/read'), /Invalid Codex RPC frame/);
     await delay(0);
     stdout.write(frame + '\n');
     await pending;
@@ -390,13 +395,13 @@ void test('RPC timeout removes the request and a late response cannot settle a l
   const { engine, messages, stdout } = stdioClient(t);
   await engine.connect();
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const timeout = assert.rejects(engine.request('slow'), /timed out: slow/);
+  const timeout = assert.rejects(rawRequest(engine, 'slow'), /timed out: slow/);
   await delay(0);
   const id = messages.at(-1)?.id;
   t.mock.timers.tick(30_000);
   await timeout;
   assert.equal(engine['pendingRequests'].size, 0);
-  const next = engine.request('next');
+  const next = rawRequest(engine, 'next');
   await delay(0);
   stdout.write(JSON.stringify({ id, result: 'late' }) + '\n');
   assert.equal(engine['pendingRequests'].size, 1);
@@ -408,7 +413,8 @@ void test('unserializable params reject before registering a pending RPC', async
   const { engine, messages } = stdioClient(t);
   const params: Record<string, unknown> = {};
   params.self = params;
-  await assert.rejects(engine.request('thread/read', params), /circular/i);
+  await engine.connect();
+  await assert.rejects(rawRequest(engine, 'thread/read', params), /circular/i);
   assert.equal(engine['pendingRequests'].size, 0);
   assert.deepEqual(
     messages.map((message) => message.method),

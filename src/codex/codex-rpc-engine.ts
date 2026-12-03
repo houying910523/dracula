@@ -131,12 +131,6 @@ export class CodexRpcEngine {
     return this.initialized && (this.codexEndpoint?.isConnected() ?? false);
   }
 
-  async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
-    if (this.disconnected) throw new CodexGatewayError('Codex is not connected');
-    if (!this.isConnected()) await this.connect();
-    return this.requestForResponse<T>(method, params);
-  }
-
   private async initialize(endpoint: CodexEndpoint): Promise<void> {
     this.initialized = false;
     try {
