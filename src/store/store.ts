@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { ControlEvent, InputEvent } from '../event-dispatcher';
+import type { ControlEvent, InputEvent } from '../event/event-dispatcher';
 import type { IncomingMessage } from '../lark/lark';
 
 // 事务句柄只传递给 Store 的 SQL 操作；业务方法不另开嵌套事务。

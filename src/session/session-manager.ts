@@ -1,7 +1,7 @@
 import type { CodexRpcEngine } from '../codex/codex-rpc-engine';
 import type { ThreadReference } from '../codex/types';
 import type { Project } from '../config';
-import type { ControlResult } from '../event-dispatcher';
+import type { ControlResult } from '../event/event-dispatcher';
 import type { Endpoint, Store, Transaction } from '../store/store';
 import type { Session } from './types';
 

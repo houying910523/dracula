@@ -1,6 +1,6 @@
 import type { CodexRpcEngine } from '../codex/codex-rpc-engine';
 import type { CodexEvent } from '../codex/types';
-import type { ControlResult } from '../event-dispatcher';
+import type { ControlResult } from '../event/event-dispatcher';
 import type { PreparedInput } from '../message-router';
 import type { SessionManager } from '../session/session-manager';
 import type { Endpoint, Store, Transaction } from '../store/store';

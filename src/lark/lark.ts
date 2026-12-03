@@ -1,5 +1,5 @@
 import type { Config } from '../config';
-import type { EventDispatcher } from '../event-dispatcher';
+import type { EventDispatcher } from '../event/event-dispatcher';
 import type { Endpoint, Store } from '../store/store';
 import type * as LarkCardRenderer from './lark-card-renderer';
 import type { CardJson } from './lark-card-renderer';

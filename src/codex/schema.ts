@@ -31,7 +31,11 @@ const rpcMessageSchema = z
       message.method !== undefined ||
       (message.id !== undefined && 'result' in message !== 'error' in message),
   );
-const threadSchema = z.looseObject({ id: z.string().min(1), cwd: z.string().min(1) });
+const threadSchema = z.looseObject({
+  id: z.string().min(1),
+  name: z.string().nullable().optional(),
+  cwd: z.string().min(1),
+});
 const turnSchema = z.looseObject({
   id: z.string().min(1),
   items: z.array(z.unknown()),

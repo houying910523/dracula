@@ -37,6 +37,7 @@ import {
   threadSchema,
   turnSchema,
 } from './schema';
+import { EventType } from '../event/types';
 
 function textInput(input: readonly TurnInput[]): UserInput[] {
   const messages = parse(
@@ -291,11 +292,13 @@ export class CodexRpcEngine {
     if (this.pendingServerRequests.has(requestId)) return;
     this.pendingServerRequests.set(requestId, 'pending');
     this.dispatch({
-      type: 'codex.request',
-      serverEpoch,
-      rpcId: requestId,
-      method: method.data,
-      params,
+      eventType: EventType['codex.request'],
+      payload: {
+        serverEpoch,
+        rpcId: requestId,
+        method: method.data,
+        params,
+      },
     });
   }
 
@@ -326,10 +329,12 @@ export class CodexRpcEngine {
       this.pendingServerRequests.delete(resolved.data.requestId);
     }
     this.dispatch({
-      type: 'codex.notification',
-      serverEpoch,
-      method: method.data,
-      params,
+      eventType: EventType['codex.notification'],
+      payload: {
+        serverEpoch,
+        method: method.data,
+        params,
+      },
     });
   }
 
@@ -341,9 +346,11 @@ export class CodexRpcEngine {
         'Codex connection closed',
       );
       this.dispatch({
-        type: 'appServer.unavailable',
-        serverEpoch: this.serverEpoch,
-        reason: error.message,
+        eventType: EventType['appServer.unavailable'],
+        payload: {
+          serverEpoch: this.serverEpoch,
+          reason: error.message,
+        },
       });
     }
   }
@@ -356,7 +363,12 @@ export class CodexRpcEngine {
       threadSchema,
       serverEpoch,
     );
-    return threads.map((thread) => ({ serverEpoch, threadId: thread.id, cwd: thread.cwd }));
+    return threads.map((thread) => ({
+      serverEpoch,
+      threadId: thread.id,
+      cwd: thread.cwd,
+      name: thread.name ?? null,
+    }));
   }
 
   async startThread(cwd: string): Promise<ThreadReference> {
@@ -367,7 +379,7 @@ export class CodexRpcEngine {
     } satisfies ThreadStartParams);
     const { thread } = parse(z.object({ thread: threadSchema }), result, 'thread/start');
     if (thread.cwd !== cwd) throw new CodexProtocolError('thread/start returned a different cwd');
-    return { serverEpoch, threadId: thread.id, cwd: thread.cwd };
+    return { serverEpoch, threadId: thread.id, cwd: thread.cwd, name: thread.name ?? null };
   }
 
   async resumeThread(threadId: string): Promise<ThreadReference> {
@@ -377,7 +389,7 @@ export class CodexRpcEngine {
     const { thread } = parse(z.object({ thread: threadSchema }), result, 'thread/resume');
     if (thread.id !== threadId)
       throw new CodexProtocolError('thread/resume returned a different thread');
-    return { serverEpoch, threadId: thread.id, cwd: thread.cwd };
+    return { serverEpoch, threadId: thread.id, cwd: thread.cwd, name: thread.name ?? null };
   }
 
   async startTurn(

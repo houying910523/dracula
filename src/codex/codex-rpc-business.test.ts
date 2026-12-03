@@ -3,7 +3,13 @@ import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { setImmediate as nextTick } from 'node:timers/promises';
 import { CodexRpcEngine } from './codex-rpc-engine';
-import type { CodexEvent, CodexStdioEndpointConfig, RpcId, TurnInput } from './types';
+import {
+  type CodexEvent,
+  type CodexStdioEndpointConfig,
+  type RpcId,
+  type TurnInput,
+} from './types';
+import { EventType } from '../event/types';
 
 type Frame = {
   id?: RpcId;
@@ -68,10 +74,13 @@ void test('thread methods map references, preserve cwd and follow cursors past e
       const result =
         frame.params?.cursor === null
           ? { data: [], nextCursor: 'page-2' }
-          : { data: [{ id: 'thread-1', cwd: '/workspace' }], nextCursor: null };
+          : { data: [{ id: 'thread-1', cwd: '/workspace', name: 'workspace' }], nextCursor: null };
       send({ id: frame.id, result });
     } else if (frame.method === 'thread/start' || frame.method === 'thread/resume') {
-      send({ id: frame.id, result: { thread: { id: 'thread-1', cwd: '/workspace' } } });
+      send({
+        id: frame.id,
+        result: { thread: { id: 'thread-1', cwd: '/workspace', name: 'workspace' } },
+      });
     }
   });
   await engine.connect();
@@ -79,7 +88,12 @@ void test('thread methods map references, preserve cwd and follow cursors past e
     clientInfo: { name: 'dracula', version: '0.1.0' },
     capabilities: { experimentalApi: true, requiredHumanApproval: true, requestAttestation: false },
   });
-  const thread = { serverEpoch: 'epoch-1', threadId: 'thread-1', cwd: '/workspace' };
+  const thread = {
+    serverEpoch: 'epoch-1',
+    threadId: 'thread-1',
+    cwd: '/workspace',
+    name: 'workspace',
+  };
   assert.deepEqual(await engine.listThread(), [thread]);
   assert.deepEqual(await engine.startThread('/workspace'), thread);
   assert.deepEqual(await engine.resumeThread('thread-1'), thread);
@@ -145,10 +159,12 @@ void test('RPC responses resolve only the promise while notifications dispatch i
   assert.deepEqual(
     events,
     ['turn/started', 'turn/completed'].map((method) => ({
-      type: 'codex.notification',
-      serverEpoch: 'epoch-1',
-      method,
-      params: { threadId: 'thread-1', turn: { id: 'turn-1' } },
+      eventType: EventType['codex.notification'],
+      payload: {
+        serverEpoch: 'epoch-1',
+        method,
+        params: { threadId: 'thread-1', turn: { id: 'turn-1' } },
+      },
     })),
   );
   assert.deepEqual(await started, {
@@ -245,14 +261,14 @@ void test('connection loss invalidates pending approvals and a new epoch cannot 
   const pending = assert.rejects(engine.startTurn('t1', input, 'op1'), /closed/);
   stdout.end();
   await pending;
-  assert.equal(events.at(-1)?.type, 'appServer.unavailable');
+  assert.equal(events.at(-1)?.eventType, EventType['appServer.unavailable']);
   const replacement = streams('epoch-2');
   await Promise.all([engine.connect(), engine.connect()]);
   replacement.send({ id: 7, method: 'item/fileChange/requestApproval', params: {} });
   await assert.rejects(engine.respond('epoch-1', 7, {}), /old.*epoch/);
   await engine.respond('epoch-2', 7, { decision: 'decline' });
   assert.equal(frames.filter((frame) => frame.method === 'turn/start').length, 1);
-  assert.equal(events.at(-1)?.serverEpoch, 'epoch-2');
+  assert.equal(events.at(-1)?.payload.serverEpoch, 'epoch-2');
 });
 
 void test('malformed results and repeated pagination cursors fail without fabricating references', async (t) => {
@@ -396,13 +412,11 @@ for (const type of ['codex.notification', 'codex.request'] as const) {
   void test(`${type} dispatch errors reach the error callback without failing unrelated RPCs`, async (t) => {
     const stdin = new PassThrough();
     const stdout = new PassThrough();
-    const errors: { error: unknown; event: CodexEvent }[] = [];
+    const errors: CodexEvent[] = [];
     const failure = new Error('event store unavailable');
     const engine = new CodexRpcEngine(
       () => ({ kind: 'stdio', stdin, stdout, serverEpoch: 'epoch-1' }),
-      () => {
-        throw failure;
-      },
+      (event) => errors.push(event),
     );
     t.after(() => engine.disconnect());
     let rpcId: RpcId | undefined;

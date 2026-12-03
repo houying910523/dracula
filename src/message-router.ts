@@ -1,5 +1,5 @@
 import type { Config } from './config';
-import type { ControlResult } from './event-dispatcher';
+import type { ControlResult } from './event/event-dispatcher';
 import type { LarkTransport, NormalizedMessage } from './lark/lark';
 import type { SessionManager } from './session/session-manager';
 import type { InboxMessage, Store, Transaction } from './store/store';

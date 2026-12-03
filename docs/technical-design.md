@@ -72,7 +72,7 @@ flowchart LR
 | `src/worker/task-runner.ts` | 轮次执行状态机、唯一输入绑定、目录队列、补充、审批/回答、停止、恢复；没有独立事件队列 | `bindInput()`、`submitBoundInput()`、`trySendOperation()`、`approve()`、`deny()`、`answer()`、`stopRun()`、`continueRun()`、`onCodexEvent()`、`schedule()`、`recoverRuns()` |
 | `src/codex/codex-app-server.ts` | app-server 子进程生命周期、epoch、重启与进程组清理；不提供 RPC 控制方法 | `start()`、`stop()` |
 | `src/codex/codex-rpc-engine.ts` | stdio 协议、握手、RPC 请求/响应与类型化控制方法；依赖 CodexAppServer 和 EventDispatcher | `startThread()`、`resumeThread()`、`startTurn()`、`steerTurn()`、`interruptTurn()`、`readThread()`、`respond()` |
-| `src/event-dispatcher.ts` | 控制事件统一入序与单消费者分发；提交后的类型化观察通知；不实现业务策略 | `dispatch()`、`handle()`、`on()`、`emit()`、`start()`、`stop()`、`dispose()` |
+| `../src/event/event-dispatcher.ts` | 控制事件统一入序与单消费者分发；提交后的类型化观察通知；不实现业务策略 | `dispatch()`、`handle()`、`on()`、`emit()`、`start()`、`stop()`、`dispose()` |
 | `src/lark/lark-card-renderer.ts` | 无状态的纯渲染模块：将传入快照转换成展示视图和卡片 JSON，完成布局、转义与内容分片 | `buildRunView(snapshot)`、`renderRun(view)`、`renderReply(view)` |
 
 不再保留职责混合的 Coordinator。SessionManager 写会话与入口绑定，TaskRunner 写运行、操作和交互记录；上述写入仅由 EventDispatcher 的单消费者调用。业务事务通过 Store 写展示快照/版本；LarkTransport 的投递 worker 写提交后的渲染与网络投递结果，LarkCardRenderer 不访问 Store。各模块通过构造参数接收依赖，不使用全局单例或从事件总线反查服务。

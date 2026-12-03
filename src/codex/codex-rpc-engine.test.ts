@@ -8,6 +8,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import type { CodexEvent, CodexStdioEndpointConfig } from './types';
 import { CodexProtocolError, type CodexEndpoint } from './codex-endpoint';
 import { CodexRpcEngine } from './codex-rpc-engine';
+import { EventType } from '../event/types';
 
 type Request = { id?: number; method: string };
 
@@ -348,13 +349,18 @@ void test('stdio matches out-of-order responses and keeps server requests separa
   assert.deepEqual(await Promise.all([first, second]), ['first result', 'second result']);
   assert.deepEqual(events, [
     {
-      type: 'codex.request',
-      serverEpoch: '0',
-      rpcId: firstId,
-      method: 'item/fileChange/requestApproval',
-      params: {},
+      eventType: EventType['codex.request'],
+      payload: {
+        serverEpoch: '0',
+        rpcId: firstId,
+        method: 'item/fileChange/requestApproval',
+        params: {},
+      },
     },
-    { type: 'codex.notification', serverEpoch: '0', method: 'turn/started', params: {} },
+    {
+      eventType: EventType['codex.notification'],
+      payload: { serverEpoch: '0', method: 'turn/started', params: {} },
+    },
   ]);
   assert.equal(engine['pendingRequests'].size, 0);
 });
