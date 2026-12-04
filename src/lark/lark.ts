@@ -1,62 +1,219 @@
+import * as Lark from '@larksuiteoapi/node-sdk';
 import type { Config } from '../config';
 import type { EventDispatcher } from '../event/event-dispatcher';
-import type { Endpoint, Store } from '../store/store';
+import { EventType } from '../event/types';
+import type { Store } from '../store/store';
 import type * as LarkCardRenderer from './lark-card-renderer';
 import type { CardJson } from './lark-card-renderer';
-
-export type NormalizedMessage = {
-  tenantKey: string;
-  messageId: string;
-  senderOpenId: string;
-  chatId: string;
-  kind: 'p2p' | 'topic';
-  rootMessageId?: string;
-  threadId?: string;
-  mentionsBot: boolean;
-  text: string;
-};
-
-// 接收时尚未完成话题解析，不能据此绑定 session/run。
-export type IncomingMessage = Omit<NormalizedMessage, 'kind'> & {
-  kind: 'p2p' | 'group';
-  eventId?: string;
-  parentMessageId?: string;
-};
-
-export type SentMessage = {
-  messageId: string;
-  threadId?: string;
-};
+import type {
+  LarkClient,
+  LarkInput,
+  LarkInputReceivedEvent,
+  LarkMessageEvent,
+  LarkTrigger,
+  LarkWsClient,
+  SentMessage,
+} from './types';
 
 export class LarkTransport {
+  private readonly client: LarkClient;
+  private readonly wsClient: LarkWsClient;
+  private botOpenId?: string;
+
   constructor(
-    private readonly config: Config,
+    config: Config,
     private readonly store: Store,
     private readonly dispatcher: EventDispatcher,
     private readonly renderer: typeof LarkCardRenderer,
-  ) {}
+    sdk?: { client?: LarkClient; wsClient?: LarkWsClient },
+  ) {
+    const sdkConfig = {
+      appId: config.larkAppId,
+      appSecret: config.larkAppSecret,
+      domain: config.larkHost,
+    };
+    this.client =
+      sdk?.client ??
+      (new Lark.Client({
+        ...sdkConfig,
+        disableTokenCache: false,
+      }) as LarkClient);
+    this.wsClient =
+      sdk?.wsClient ??
+      (new Lark.WSClient({
+        ...sdkConfig,
+        loggerLevel: Lark.LoggerLevel.info,
+        source: 'dracula',
+      }) as LarkWsClient);
+    void this.renderer;
+  }
 
   async start(): Promise<void> {
-    throw new Error('LarkTransport.start is not implemented');
+    this.botOpenId = await this.fetchBotOpenId();
+    const eventDispatcher = new Lark.EventDispatcher({}).register({
+      'im.message.receive_v1': (data) => this.acceptMessage(data),
+    });
+    await this.wsClient.start({ eventDispatcher });
   }
 
   async stop(): Promise<void> {
-    throw new Error('LarkTransport.stop is not implemented');
+    this.wsClient.close({ force: true });
   }
 
-  async send(endpoint: Endpoint, card: CardJson, uuid: string): Promise<SentMessage> {
-    throw new Error('LarkTransport.send is not implemented');
+  async send(trigger: LarkTrigger, card: CardJson, uuid: string): Promise<SentMessage> {
+    const content = JSON.stringify(card);
+    const response =
+      trigger.kind === 'group_topic_message'
+        ? await this.client.im.message.reply({
+            path: { message_id: trigger.rootMessageId },
+            data: { msg_type: 'interactive', content, uuid, reply_in_thread: true },
+          })
+        : await this.client.im.message.create({
+            params: { receive_id_type: 'chat_id' },
+            data: { receive_id: trigger.chatId, msg_type: 'interactive', content, uuid },
+          });
+    const message = response.data;
+    if (!message?.message_id) {
+      throw new Error('Lark send response missing message_id');
+    }
+    return { messageId: message.message_id, threadId: message.thread_id };
   }
 
   async patch(messageId: string, card: CardJson): Promise<void> {
-    throw new Error('LarkTransport.patch is not implemented');
+    await this.client.im.message.patch({
+      path: { message_id: messageId },
+      data: { content: JSON.stringify(card) },
+    });
   }
 
-  async resolveTopic(message: IncomingMessage): Promise<NormalizedMessage> {
-    throw new Error('LarkTransport.resolveTopic is not implemented');
+  async acceptMessage(data: LarkMessageEvent): Promise<void> {
+    if (!this.botOpenId) {
+      throw new Error('Lark bot identity is not initialized');
+    }
+
+    const input = normalizeLarkMessage(this.botOpenId, data);
+    if (!input) {
+      return;
+    }
+
+    const result = this.store.appendInput(input);
+    if (!result.accepted || !result.eventSeq) {
+      return;
+    }
+    const event = {
+      eventType: EventType['lark.input.received'],
+      payload: {
+        inputSeq: result.inputSeq,
+        input,
+      } as LarkInputReceivedEvent,
+    };
+    this.dispatcher.dispatch(event);
   }
 
-  async flushDue(): Promise<void> {
-    throw new Error('LarkTransport.flushDue is not implemented');
+  private async fetchBotOpenId(): Promise<string> {
+    const response = await this.client.request({ url: '/open-apis/bot/v3/info', method: 'GET' });
+    const openId = response.bot?.open_id;
+    if (!openId) {
+      throw new Error('Lark bot/v3/info response missing bot.open_id');
+    }
+    return openId;
   }
+}
+
+export function normalizeLarkMessage(
+  botOpenId: string,
+  data: LarkMessageEvent,
+  now = Date.now(),
+): LarkInput | undefined {
+  if (data.sender.sender_type !== 'user') {
+    return undefined;
+  }
+  if (data.message.message_type !== 'text') {
+    return undefined;
+  }
+
+  const chatType = data.message.chat_type;
+  if (chatType !== 'p2p' && chatType !== 'group') {
+    return undefined;
+  }
+
+  const senderOpenId = data.sender.sender_id?.open_id;
+  if (!senderOpenId) {
+    return undefined;
+  }
+
+  const text = parseTextContent(data.message.content);
+  if (text === undefined) {
+    return undefined;
+  }
+
+  const botMentionKeys = (data.message.mentions ?? [])
+    .filter((mention) => mention.id.open_id === botOpenId)
+    .map((mention) => mention.key);
+
+  return {
+    tenantKey: data.tenant_key ?? data.sender.tenant_key ?? '',
+    messageId: data.message.message_id,
+    eventId: data.event_id,
+    senderOpenId,
+    chatId: data.message.chat_id,
+    chatType,
+    messageType: 'text',
+    text: stripMentionKeys(text, botMentionKeys).trim(),
+    rootMessageId: data.message.root_id ?? rootMessageIdForRawMessage(data),
+    parentMessageId: data.message.parent_id,
+    threadId: data.message.thread_id,
+    mentionedBot: botMentionKeys.length > 0,
+    receivedAt: now,
+  };
+}
+
+export function createLarkTrigger(input: LarkInput): LarkTrigger | undefined {
+  if (input.chatType === 'p2p') {
+    return {
+      kind: 'p2p_message',
+      tenantKey: input.tenantKey,
+      chatId: input.chatId,
+      senderOpenId: input.senderOpenId,
+      messageId: input.messageId,
+    };
+  }
+
+  if (!input.rootMessageId) {
+    return undefined;
+  }
+
+  return {
+    kind: 'group_topic_message',
+    tenantKey: input.tenantKey,
+    chatId: input.chatId,
+    senderOpenId: input.senderOpenId,
+    messageId: input.messageId,
+    rootMessageId: input.rootMessageId,
+    threadId: input.threadId,
+    mentionedBot: input.mentionedBot,
+  };
+}
+
+function rootMessageIdForRawMessage(data: LarkMessageEvent): string | undefined {
+  if (data.message.chat_type !== 'group') {
+    return undefined;
+  }
+  if (data.message.parent_id) {
+    return undefined;
+  }
+  return data.message.message_id;
+}
+
+function parseTextContent(content: string): string | undefined {
+  try {
+    const parsed = JSON.parse(content) as { text?: unknown };
+    return typeof parsed.text === 'string' ? parsed.text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function stripMentionKeys(text: string, keys: string[]): string {
+  return keys.reduce((current, key) => current.replaceAll(key, ''), text);
 }

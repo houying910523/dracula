@@ -8,7 +8,9 @@ export class InboxStore {
     const row = this.database
       .prepare('SELECT seq, arrival_event_seq FROM inbox WHERE message_id = ?')
       .get(messageId);
-    if (!row) return undefined;
+    if (!row) {
+      return undefined;
+    }
     return {
       inputSeq: Number(row.seq),
       eventSeq: row.arrival_event_seq === null ? undefined : Number(row.arrival_event_seq),

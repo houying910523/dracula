@@ -1,12 +1,13 @@
 import type { Config } from './config';
 import type { ControlResult } from './event/event-dispatcher';
-import type { LarkTransport, NormalizedMessage } from './lark/lark';
+import type { LarkTransport } from './lark/lark';
+import type { LarkInput } from './lark/types';
 import type { SessionManager } from './session/session-manager';
 import type { InboxMessage, Store, Transaction } from './store/store';
 import type { TaskRunner } from './worker/task-runner';
 
 export type PreparedInput = Omit<InboxMessage, 'message'> & {
-  message: NormalizedMessage;
+  message: LarkInput;
 };
 
 export class MessageRouter {

@@ -12,8 +12,9 @@ async function client(t: TestContext, transport: 'stdio' | 'websocket') {
     codexTransport: transport,
     defaultWorkspace: process.cwd(),
     projects: [],
-    larkAppId: '',
-    larkAppSecret: '',
+    databasePath: ':memory:',
+    larkAppId: 'app-id',
+    larkAppSecret: 'app-secret',
   });
   const engine = new CodexRpcEngine(
     () => server.endpoint(),

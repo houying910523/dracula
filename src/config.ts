@@ -9,8 +9,10 @@ export type Project = {
 export type Config = {
   defaultWorkspace: string;
   projects: Project[];
+  databasePath: string;
   larkAppId: string;
   larkAppSecret: string;
+  larkHost?: string;
   codexBin: string;
   codexTransport?: 'stdio' | 'websocket';
 };
@@ -23,6 +25,7 @@ const projectSchema = z.object({
 const configJsonSchema = z.object({
   defaultWorkspace: z.string().min(1),
   projects: z.array(projectSchema),
+  larkHost: z.string().optional(),
   codexTransport: z.enum(['stdio', 'websocket']).optional(),
 });
 
@@ -36,8 +39,10 @@ export async function loadConfig(): Promise<Config> {
   return {
     defaultWorkspace: await realDirectory(json.defaultWorkspace, 'defaultWorkspace'),
     projects: await realProjects(json.projects),
+    databasePath: process.env.DRACULA_DB || '.data/dracula.sqlite',
     larkAppId,
     larkAppSecret,
+    larkHost: json.larkHost ?? 'https://fsopen.bytedance.net',
     codexBin: process.env.CODEX_BIN || 'codex',
     codexTransport: json.codexTransport,
   };
@@ -45,7 +50,9 @@ export async function loadConfig(): Promise<Config> {
 
 function requiredEnv(name: string): string {
   const value = process.env[name];
-  if (!value) throw new Error(`${name} is required`);
+  if (!value) {
+    throw new Error(`${name} is required`);
+  }
   return value;
 }
 
@@ -61,11 +68,14 @@ async function realProjects(projects: Project[]): Promise<Project[]> {
 async function realDirectory(path: string, label: string): Promise<string> {
   try {
     const resolved = await realpath(path);
-    if (!(await stat(resolved)).isDirectory())
+    if (!(await stat(resolved)).isDirectory()) {
       throw new Error(`${label} must be a directory: ${path}`);
+    }
     return resolved;
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith(`${label} must be`)) throw error;
+    if (error instanceof Error && error.message.startsWith(`${label} must be`)) {
+      throw error;
+    }
     throw new Error(`${label} must be an existing directory: ${path}`, { cause: error });
   }
 }

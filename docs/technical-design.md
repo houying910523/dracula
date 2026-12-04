@@ -8,18 +8,18 @@
 
 ## 1. 技术决策与验证基线
 
-| 项目 | 选择 | 原因及约束 |
-| --- | --- | --- |
-| 运行时 | Node.js 24.18.x、TypeScript、ESM | 当前环境已安装；使用原生子进程、流、SQLite 和测试工具 |
-| 构建 | TypeScript 类型检查 + esbuild 打包 | 源码相对导入不写后缀，使用 Bundler 模块解析；输出 `dist/index.js`，第三方包保持外部依赖 |
-| 服务形态 | 一个 Node 进程，一个受管 Codex app-server 子进程 | 同一执行实例承载多个 thread；不按会话启动进程 |
-| 飞书接入 | `@larksuiteoapi/node-sdk` 的 `WSClient`、`EventDispatcher`、`Client` | SDK 分发器在项目内命名为 `LarkEventDispatcher`，与业务事件总线区分 |
-| Codex 通信 | stdio、按行 JSON 消息、双向请求 | 与子进程生命周期绑定，无需监听端口或 WebSocket 认证 |
-| 数据库 | 本地 SQLite，`node:sqlite` 的 `DatabaseSync` | 支持原子去重、条件更新和唯一约束，无新增数据库驱动 |
-| 卡片 | Card 2.0，全量渲染，IM 消息发送及 patch | 只合并刷新，不使用打字机流式模式或回调按钮 |
-| 调度与顺序 | `EventDispatcher` 内部有序分发，`TaskRunner` 管目录队列 | 输入、Codex 终态、RPC 完成和发送许可共享一个消费者，不各自 FIFO |
-| 模块事件 | 类型化 `EventDispatcher`；观察通知复用 Node `EventEmitter` | 控制事件按序处理，观察通知提交后分发；持久化由 Store 负责 |
-| 配置与日志 | JSON 配置 + 环境变量；Zod、Pino | 复用现有依赖，日志关联 session/run/message，不记录密钥 |
+| 项目       | 选择                                                                 | 原因及约束                                                                              |
+| ---------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| 运行时     | Node.js 24.18.x、TypeScript、ESM                                     | 当前环境已安装；使用原生子进程、流、SQLite 和测试工具                                   |
+| 构建       | TypeScript 类型检查 + esbuild 打包                                   | 源码相对导入不写后缀，使用 Bundler 模块解析；输出 `dist/index.js`，第三方包保持外部依赖 |
+| 服务形态   | 一个 Node 进程，一个受管 Codex app-server 子进程                     | 同一执行实例承载多个 thread；不按会话启动进程                                           |
+| 飞书接入   | `@larksuiteoapi/node-sdk` 的 `WSClient`、`EventDispatcher`、`Client` | SDK 分发器在项目内命名为 `LarkEventDispatcher`，与业务事件总线区分                      |
+| Codex 通信 | stdio、按行 JSON 消息、双向请求                                      | 与子进程生命周期绑定，无需监听端口或 WebSocket 认证                                     |
+| 数据库     | 本地 SQLite，`node:sqlite` 的 `DatabaseSync`                         | 支持原子去重、条件更新和唯一约束，无新增数据库驱动                                      |
+| 卡片       | Card 2.0，全量渲染，IM 消息发送及 patch                              | 只合并刷新，不使用打字机流式模式或回调按钮                                              |
+| 调度与顺序 | `EventDispatcher` 内部有序分发，`TaskRunner` 管目录队列              | 输入、Codex 终态、RPC 完成和发送许可共享一个消费者，不各自 FIFO                         |
+| 模块事件   | 类型化 `EventDispatcher`；观察通知复用 Node `EventEmitter`           | 控制事件按序处理，观察通知提交后分发；持久化由 Store 负责                               |
+| 配置与日志 | JSON 配置 + 环境变量；Zod、Pino                                      | 复用现有依赖，日志关联 session/run/message，不记录密钥                                  |
 
 **不使用远程 RDS。** 单实例、单机本地状态适合 SQLite。后续只有多实例共同调度或执行节点拆分时，才需要重新设计数据库与锁；不能仅把 SQLite 替换成 MySQL 就认为已支持多实例。
 
@@ -78,20 +78,20 @@ flowchart LR
 
 这些是同一进程内的模块，不是独立微服务。建议文件边界如下，协议生成代码单独放在 `../src/codex/protocol`：
 
-| 文件 / 模块 | 负责 | 对外入口 |
-| --- | --- | --- |
-| `src/index.ts` | 配置校验、实例装配、订阅注册与清理、启动和退出；不放业务分支 | `main()` |
-| `src/config.ts` | Zod 配置校验、`realpath`、目录可用性检查 | `loadConfig()` |
-| `src/store/store.ts` | SQL、短事务、迁移、控制事件持久化与条件更新；不执行网络 I/O | `transaction(fn)`、`appendInput()`、`appendEvent()`、按业务用途的查询/写入函数 |
-| `src/lark/lark.ts` | SDK 生命周期、消息接入与话题解析；内部投递 worker 负责展示记录、版本合并、发送/更新、限流和重试 | `start()`、`stop()`、`send()`、`patch()`、`resolveTopic()`、`flushDue()` |
-| `src/message-router.ts` | 由 EventDispatcher 调用，解析命令与入口，调用会话或任务 API；没有独立消费队列 | `prepareInput()`、`routeInput()` |
-| `src/session/session-manager.ts` | 多会话注册与入口绑定、当前会话选择、Codex thread 关联与载入、会话恢复 | `createSession()`、`listSessions()`、`selectSession()`、`getSession()`、`ensureThread()`、`restoreSessions()` |
-| `src/worker/task-runner.ts` | 轮次执行状态机、唯一输入绑定、目录队列、补充、审批/回答、停止、恢复；没有独立事件队列 | `bindInput()`、`submitBoundInput()`、`trySendOperation()`、`approve()`、`deny()`、`answer()`、`stopRun()`、`continueRun()`、`onCodexEvent()`、`schedule()`、`recoverRuns()` |
-| `src/codex/codex-app-server.ts` | app-server 子进程生命周期、epoch、重启与进程组清理；不提供 RPC 控制方法 | `start()`、`stop()` |
-| `src/codex/codex-rpc-engine.ts` | stdio 协议、握手、RPC 请求/响应与类型化控制方法；依赖 CodexAppServer 和 EventDispatcher | `startThread()`、`resumeThread()`、`startTurn()`、`steerTurn()`、`interruptTurn()`、`readThread()`、`respond()` |
-| `src/event/types.ts` | 当前事件类型与统一事件载荷结构；Codex 事件复用该结构 | `EventType`、`XEvent`、`EventHandler` |
-| `src/event/event-dispatcher.ts` | 当前内存 FIFO 单消费者分发；不实现业务策略、持久化或观察通知 | `dispatch()`、`handle()`、`start()`、`stop()`、`dispose()` |
-| `src/lark/lark-card-renderer.ts` | 无状态的纯渲染模块：将传入快照转换成展示视图和卡片 JSON，完成布局、转义与内容分片 | `buildRunView(snapshot)`、`renderRun(view)`、`renderReply(view)` |
+| 文件 / 模块                      | 负责                                                                                    | 对外入口                                                                                                                                                                    |
+| -------------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/index.ts`                   | 配置校验、实例装配、订阅注册与清理、启动和退出；不放业务分支                            | `main()`                                                                                                                                                                    |
+| `src/config.ts`                  | Zod 配置校验、`realpath`、目录可用性检查                                                | `loadConfig()`                                                                                                                                                              |
+| `src/store/store.ts`             | SQL、短事务、迁移、控制事件持久化与条件更新；不执行网络 I/O                             | `transaction(fn)`、`appendInput()`、`appendEvent()`、按业务用途的查询/写入函数                                                                                              |
+| `src/lark/lark.ts`               | SDK 生命周期、消息接入；内部投递 worker 负责展示记录、版本合并、发送/更新、限流和重试   | `start()`、`stop()`、`send()`、`patch()`、`flushDue()`                                                                                                                      |
+| `src/message-router.ts`          | 由 EventDispatcher 调用，解析命令与入口，调用会话或任务 API；没有独立消费队列           | `prepareInput()`、`routeInput()`                                                                                                                                            |
+| `src/session/session-manager.ts` | 多会话注册与入口绑定、当前会话选择、Codex thread 关联与载入、会话恢复                   | `createSession()`、`listSessions()`、`selectSession()`、`getSession()`、`ensureThread()`、`restoreSessions()`                                                               |
+| `src/worker/task-runner.ts`      | 轮次执行状态机、唯一输入绑定、目录队列、补充、审批/回答、停止、恢复；没有独立事件队列   | `bindInput()`、`submitBoundInput()`、`trySendOperation()`、`approve()`、`deny()`、`answer()`、`stopRun()`、`continueRun()`、`onCodexEvent()`、`schedule()`、`recoverRuns()` |
+| `src/codex/codex-app-server.ts`  | app-server 子进程生命周期、epoch、重启与进程组清理；不提供 RPC 控制方法                 | `start()`、`stop()`                                                                                                                                                         |
+| `src/codex/codex-rpc-engine.ts`  | stdio 协议、握手、RPC 请求/响应与类型化控制方法；依赖 CodexAppServer 和 EventDispatcher | `startThread()`、`resumeThread()`、`startTurn()`、`steerTurn()`、`interruptTurn()`、`readThread()`、`respond()`                                                             |
+| `src/event/types.ts`             | 当前事件类型与统一事件载荷结构；Codex 事件复用该结构                                    | `EventType`、`XEvent`、`EventHandler`                                                                                                                                       |
+| `src/event/event-dispatcher.ts`  | 当前内存 FIFO 单消费者分发；不实现业务策略、持久化或观察通知                            | `dispatch()`、`handle()`、`start()`、`stop()`、`dispose()`                                                                                                                  |
+| `src/lark/lark-card-renderer.ts` | 无状态的纯渲染模块：将传入快照转换成展示视图和卡片 JSON，完成布局、转义与内容分片       | `buildRunView(snapshot)`、`renderRun(view)`、`renderReply(view)`                                                                                                            |
 
 不再保留职责混合的 Coordinator。SessionManager 写会话与入口绑定，TaskRunner 写运行、操作和交互记录；上述写入仅由 EventDispatcher 的单消费者调用。业务事务通过 Store 写展示快照/版本；LarkTransport 的投递 worker 写提交后的渲染与网络投递结果，LarkCardRenderer 不访问 Store。各模块通过构造参数接收依赖，不使用全局单例或从事件总线反查服务。
 
@@ -175,10 +175,10 @@ type EventHandler = (event: XEvent & { seq: number }) => void | Promise<void>;
 
 同一组件内部区分两条路径，使用不同的类型表，避免把会改变运行状态的事件误当成普通广播：
 
-| 路径 | 接口与处理方式 | 处理方 |
-| --- | --- | --- |
+| 路径     | 接口与处理方式                                                                                                                 | 处理方                                                                                              |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
 | 控制事件 | `dispatch(event)` 通过 Store 原子入库并返回接收序号，内部单消费者按 seq 分发；`handle(type, handler)` 为每类注册唯一业务处理器 | input -> MessageRouter；turn、请求、超时、发送许可 -> TaskRunner；thread 关联结果 -> SessionManager |
-| 观察通知 | 事务提交后 `emit(notification)`；`on(type, listener)` 可有多个监听器，复用 Node EventEmitter | LarkTransport 唤醒内部投递 worker，日志订阅状态变化 |
+| 观察通知 | 事务提交后 `emit(notification)`；`on(type, listener)` 可有多个监听器，复用 Node EventEmitter                                   | LarkTransport 唤醒内部投递 worker，日志订阅状态变化                                                 |
 
 `dispatch` 返回仅表示已经接受，不能等同于任务执行完成。输入事件的 inbox 与控制事件原子写入由 Store.appendInput 完成，其他控制事件由 Store.appendEvent 完成。Store 保存顺序和应用标记，EventDispatcher 只维护消费循环与处理器注册；内部循环不单独导出为模块。
 
@@ -186,12 +186,12 @@ type EventHandler = (event: XEvent & { seq: number }) => void | Promise<void>;
 
 app-server 生命周期控制事件统一由 TaskRunner 的处理器承接，必要时调用 SessionManager 失效 thread 载入标记；不能给同一控制事件分别注册两个会修改业务状态的监听器。LarkTransport 的投递 worker 只订阅提交后的观察通知，不参与控制处理器的完成条件；LarkCardRenderer 没有事件订阅。
 
-| 观察通知 | 产生方（提交后发布） | 监听方 | 载荷 |
-| --- | --- | --- | --- |
-| `appServer.ready` / `unavailable` / `exited` | 生命周期控制处理器 | 日志 | `{serverEpoch}` 及诊断字段；业务状态已在有序路径处理 |
-| `session.created` / `session.selected` | SessionManager | 日志 | `{endpointId, sessionId}` |
-| `run.updated` | TaskRunner | LarkTransport、日志 | `{sessionId, runId, urgent}` |
-| `delivery.ready` | MessageRouter | LarkTransport | `{deliveryId}` |
+| 观察通知                                     | 产生方（提交后发布） | 监听方              | 载荷                                                 |
+| -------------------------------------------- | -------------------- | ------------------- | ---------------------------------------------------- |
+| `appServer.ready` / `unavailable` / `exited` | 生命周期控制处理器   | 日志                | `{serverEpoch}` 及诊断字段；业务状态已在有序路径处理 |
+| `session.created` / `session.selected`       | SessionManager       | 日志                | `{endpointId, sessionId}`                            |
+| `run.updated`                                | TaskRunner           | LarkTransport、日志 | `{sessionId, runId, urgent}`                         |
+| `delivery.ready`                             | MessageRouter        | LarkTransport       | `{deliveryId}`                                       |
 
 观察监听器只同步登记工作并返回，不直接修改业务状态，也不等待网络或渲染完成；异常由包装器记录并上报，不能回滚已提交事务或阻塞控制消费。控制处理器在短事务内失败则不标记 applied，按业务/持久化错误受控处理，不静默跳过。入口元数据准备的有界等待单独定义在 §2.6，不允许把一般控制处理器写成任意长异步流程。
 
@@ -204,7 +204,7 @@ app-server 生命周期控制事件统一由 TaskRunner 的处理器承接，必
 当前代码仅保证单进程内存队列的 FIFO 顺序。下列基于 `domain_events.seq`、`inbox` 绑定、
 Store 事务和恢复状态的规则是后续持久化实现目标，尚未落地。
 
-- `domain_events.seq` 是服务观察顺序的唯一依据。飞书回调在一个同步短事务中追加 inbox 与 `input.received`，并填写 inbox.arrival_event_seq 后 ACK；Codex stdout 解析器和其他控制事件源在完成解析时同步追加。期间不能先 await 再入序。
+- `domain_events.seq` 是服务观察顺序的唯一依据。飞书回调在一个同步短事务中追加 inbox 与 `lark.input.received`，并填写 inbox.arrival_event_seq 后 ACK；Codex stdout 解析器和其他控制事件源在完成解析时同步追加。期间不能先 await 再入序。
 - dispatch 输入事件时由 Store.appendInput 在同事务内先按 tenant/message 唯一键判断重复；重复投递返回既有记录，不再追加控制事件。不能为同一 inbox 行建立第二个输入应用事件。
 - 单消费者严格按 seq 处理。输入由 Router 解析入口和命令后，**只由 TaskRunner.bindInput 在这条事件的应用事务中绑定 session/run/input_role**，与后续状态和 applied 标记一并提交。接收插入 inbox 不是绑定点。
 - 输入事件排在 completed 前，则绑定该旧 run 为补充；即使随后发送 steer 时它已结束，也只能提示未送达，不能新开任务。completed 排在输入前，则该输入按空闲状态成为新轮次。按本服务观察顺序，不假定飞书发送时间与 Codex 时间戳可比较。
@@ -215,15 +215,15 @@ Store 事务和恢复状态的规则是后续持久化实现目标，尚未落�
 ### 2.7 数据交互约定
 
 ```ts
-type NormalizedMessage = {
+type LarkInput = {
   tenantKey: string;
   messageId: string;
   senderOpenId: string;
   chatId: string;
-  kind: 'p2p' | 'topic';
+  chatType: 'p2p' | 'group';
   rootMessageId?: string;
   threadId?: string;
-  mentionsBot: boolean;
+  mentionedBot: boolean;
   text: string;
 };
 
@@ -249,26 +249,31 @@ CodexRpcEngine 发布的协议事件载荷放在 `payload` 中。未知通知记
 
 ## 3. 飞书接入与入口解析
 
+详细边界以 [lark-integration-spec.md](lark-integration-spec.md) 为准。本章只保留与整体架构相关的摘要；实现时不要把当前代码里的命名视为强约束。
+
 ### 3.1 接入配置
 
 - 以应用 Bot 身份使用 SDK，开启机器人能力及 `im.message.receive_v1` 长连接事件。
 - 开通私聊接收、群消息接收、Bot 发消息，以及读取消息用于话题核对和投递核对的权限。
 - 群聊必须申请能够接收群内普通消息的权限，不能只配置接收 @机器人的消息，否则“首次 @ 后自动续聊”无法实现。后台以 `im:message.group_msg`、`im:message.p2p_msg`、`im:message:send_as_bot`、`im:message:readonly` 对应能力核对实际权限清单。
-- 配置 Bot 的 `open_id` 用于精确判断 mention；不用显示名称比较。仅移除消息中匹配该 Bot 的 mention 占位符，保留正文和其他 mention 的文字。
-- `sender.sender_type` 不是用户类型时直接忽略。私聊再比较配置的本人 `open_id`；群话题不与本人 ID 比较。
+- 服务启动时通过飞书 API 获取当前 Bot 的 `open_id` 并缓存在运行时，用于精确判断 mention；不配置 `LARK_BOT_OPEN_ID`，不用显示名称比较。仅移除消息中匹配该 Bot 的 mention 占位符，保留正文和其他 mention 的文字。
+- 不配置 `LARK_OWNER_OPEN_ID`，不做单 owner 限制。所有能触达 Bot 的用户都可使用；私聊按 chat 隔离，群聊按话题隔离。
+- `sender.sender_type` 不是用户类型时直接忽略；非文本输入不进入任务。
 
-SDK 文档要求事件处理在 3 秒内完成。事件回调只做校验、本地字段提取，并通过 EventDispatcher.dispatch(inputEvent) 在同一事务中追加 inbox 和控制事件，提交后返回。父消息查询在队首准备阶段完成；接收阶段不猜测或绑定目标 run，唯一绑定点见 §2.6。
+SDK 文档要求事件处理在 3 秒内完成。事件回调只做校验、本地字段提取、去重持久化和必要的内部事件投递，不调用 Codex、不执行任务、不渲染复杂卡片。父消息查询和群话题 root 解析在入口解析阶段完成；接收阶段不猜测或绑定目标 run。
 
 磁盘写入失败必须让回调失败，不能先确认接收再丢消息。实施时验证 SDK 对回调失败的响应及平台重推；服务将持久化失败视为不可用并退出，不继续承接新任务。
 
-### 3.2 入口键
+### 3.2 LarkTrigger 与入口键
 
-- 私聊：`(tenant_key, chat_id, root_message_id='')`。
-- 群话题：`(tenant_key, chat_id, root_message_id)`；`thread_id` 仅作为别名索引，不与 `root_message_id` 混成同一字段。
+Lark 层把可触发业务处理的消息归一化为 `LarkTrigger`。私聊触发使用 `p2p_message`，群话题触发使用 `group_topic_message`；Codex 会话仍由后续业务路由决定。
+
+- 私聊 trigger key：`tenant:{tenant_key}:p2p:{chat_id}`。
+- 群话题 trigger key：`tenant:{tenant_key}:group:{chat_id}:root:{root_message_id}`；`thread_id` 仅作为别名索引，不与 `root_message_id` 混成同一字段。
 - 群消息优先使用 `root_id`；根消息以自身 `message_id` 为 root。
 - 只有 `thread_id` 时先查已记录别名；未找到则通过消息 get，必要时对该 thread 列表分页定位根消息。
 - 只有 `parent_id` 时通过消息 get 解析其 root，并校验 chat 一致。解析失败保留待处理消息并提示入口无法确认，不能误归入“整个群的会话”。
-- 新根消息只有 @Bot 才建立关联；已存在话题内首次 @也绑定该话题原始 root。首条仅 `/help`、`/projects` 等无任务命令不创建 Codex thread。
+- 群聊根消息只有 @Bot 才建立新话题触发；已存在话题内首次 @也绑定该话题原始 root。已经绑定 Conversation 的群话题后续普通文字也触发；未绑定且未 @Bot 的群消息忽略。首条仅 `/help`、`/projects` 等无任务命令不创建 Codex thread。
 - 群输出使用 `message.reply({ message_id: root, reply_in_thread: true })`；保存返回的 `thread_id`。私聊用 `message.create`，接收类型为 `chat_id`。
 
 输入与 Codex 控制事件统一按 domain_events.seq 排序；inbox.seq 仅为消息主键。不同源的投递时间不保证等于实际发送/执行时间，不使用平台时间戳重排已接受事件。
@@ -302,15 +307,15 @@ CodexRpcEngine 将 stdout 以 UTF-8 流解码并按换行分帧，stdin 使用�
 
 ### 4.2 方法与字段映射
 
-| 业务动作 | 协议方法 | 关键参数 / 处理 |
-| --- | --- | --- |
-| 第一次实际执行 | `thread/start` | `cwd`、`ephemeral:false`；成功后先持久化 thread ID，再发任务 |
-| 已有会话载入 | `thread/resume` | 仅传 `threadId`，核对返回 cwd；不覆盖原指令及权限 |
-| 新轮次或确认后的继续 | `turn/start` | `threadId`、文本 `input`、`clientUserMessageId=operation.id` |
-| 执行中补充 | `turn/steer` | `threadId`、`expectedTurnId`、文本 `input`、新的 `clientUserMessageId` |
-| 停止 | `turn/interrupt` | `threadId`、当前 `turnId`；响应不等于已结束 |
-| 状态核对 | `thread/read` | `includeTurns:true`；完整性不足时分页补读 |
-| 历史补读 | `thread/turns/list`、`thread/items/list` | 使用返回的游标，不以一次响应为空认定任务不存在 |
+| 业务动作             | 协议方法                                 | 关键参数 / 处理                                                        |
+| -------------------- | ---------------------------------------- | ---------------------------------------------------------------------- |
+| 第一次实际执行       | `thread/start`                           | `cwd`、`ephemeral:false`；成功后先持久化 thread ID，再发任务           |
+| 已有会话载入         | `thread/resume`                          | 仅传 `threadId`，核对返回 cwd；不覆盖原指令及权限                      |
+| 新轮次或确认后的继续 | `turn/start`                             | `threadId`、文本 `input`、`clientUserMessageId=operation.id`           |
+| 执行中补充           | `turn/steer`                             | `threadId`、`expectedTurnId`、文本 `input`、新的 `clientUserMessageId` |
+| 停止                 | `turn/interrupt`                         | `threadId`、当前 `turnId`；响应不等于已结束                            |
+| 状态核对             | `thread/read`                            | `includeTurns:true`；完整性不足时分页补读                              |
+| 历史补读             | `thread/turns/list`、`thread/items/list` | 使用返回的游标，不以一次响应为空认定任务不存在                         |
 
 `clientUserMessageId` 用于与历史 `userMessage.clientId` 关联，**不是已经验证的服务端幂等保证**。同一个 turn 不能并发发送两条 steer；每个 session 的补充请求按顺序发出，其他 session 不受阻塞。
 
@@ -318,16 +323,16 @@ thread 在首次执行时才创建；`/new` 仅创建本地 session。`thread/st
 
 ### 4.3 通知投影
 
-| 通知 | 更新内容 |
-| --- | --- |
-| `turn/started` | 核对当前 start operation 后绑定 turn ID；已请求停止则保持 stopping 并发起 interrupt，否则进入 running；可早于 RPC 响应 |
-| `turn/plan/updated` | 以最新计划替换阶段视图 |
-| `item/started`、`item/completed` | 按 item ID 更新工具动作及状态；completed 内容覆盖 delta 缓冲 |
-| `item/agentMessage/delta` | 只进入内存缓冲；普通进展定时合并 |
-| `item/commandExecution/outputDelta` | 保留有界尾部摘要，不在数据库逐片追加日志 |
-| `turn/completed` | 采用 turn 的 `completed/interrupted/failed` 实际状态，定格结果并释放目录 |
-| `serverRequest/resolved` | 对应交互请求置为 resolved；不再接受回复 |
-| `thread/status/changed` | 核对辅助信息，不替代 turn 的终态 |
+| 通知                                | 更新内容                                                                                                               |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `turn/started`                      | 核对当前 start operation 后绑定 turn ID；已请求停止则保持 stopping 并发起 interrupt，否则进入 running；可早于 RPC 响应 |
+| `turn/plan/updated`                 | 以最新计划替换阶段视图                                                                                                 |
+| `item/started`、`item/completed`    | 按 item ID 更新工具动作及状态；completed 内容覆盖 delta 缓冲                                                           |
+| `item/agentMessage/delta`           | 只进入内存缓冲；普通进展定时合并                                                                                       |
+| `item/commandExecution/outputDelta` | 保留有界尾部摘要，不在数据库逐片追加日志                                                                               |
+| `turn/completed`                    | 采用 turn 的 `completed/interrupted/failed` 实际状态，定格结果并释放目录                                               |
+| `serverRequest/resolved`            | 对应交互请求置为 resolved；不再接受回复                                                                                |
+| `thread/status/changed`             | 核对辅助信息，不替代 turn 的终态                                                                                       |
 
 只渲染公开 agent 消息、计划、工具动作和结果；丢弃 reasoning 类通知。最终正文优先来自完整的 `agentMessage` 且 phase 为 `final_answer`；旧字段缺失时取该 turn 最后的完整 agent 消息。若 items 不完整，先分页补齐，不能用被截断的进展缓冲当最终正文。
 
@@ -341,12 +346,12 @@ turn 绑定以当前 `runs.start_operation_id`、该 operation 的 epoch/thread�
 
 服务端请求是反向 RPC，响应必须复用其原始 `id`，不能调用虚构的 `approval/respond` 方法。
 
-| method | `/approve` | `/deny` / 回答 |
-| --- | --- | --- |
-| `item/commandExecution/requestApproval` | `{decision:'accept'}`，须在 availableDecisions 中允许 | `{decision:'decline'}`；如只支持取消则使用明确展示的 cancel |
-| `item/fileChange/requestApproval` | `{decision:'accept'}` | `{decision:'decline'}` |
-| `item/permissions/requestApproval` | 原请求中的权限集合，`scope:'turn'` | `{permissions:{},scope:'turn'}` |
-| `item/tool/requestUserInput` | 不适用 | 收集 answers 后回复 `{answers:{[questionId]:{answers:[text]}}}` |
+| method                                  | `/approve`                                            | `/deny` / 回答                                                  |
+| --------------------------------------- | ----------------------------------------------------- | --------------------------------------------------------------- |
+| `item/commandExecution/requestApproval` | `{decision:'accept'}`，须在 availableDecisions 中允许 | `{decision:'decline'}`；如只支持取消则使用明确展示的 cancel     |
+| `item/fileChange/requestApproval`       | `{decision:'accept'}`                                 | `{decision:'decline'}`                                          |
+| `item/permissions/requestApproval`      | 原请求中的权限集合，`scope:'turn'`                    | `{permissions:{},scope:'turn'}`                                 |
+| `item/tool/requestUserInput`            | 不适用                                                | 收集 answers 后回复 `{answers:{[questionId]:{answers:[text]}}}` |
 
 不发 `acceptForSession`、策略 amendment 或 session scope 的扩大授权。没有可用单次同意选项时，卡片说明原因，拒绝 `/approve`，仍允许拒绝或停止。
 
@@ -514,13 +519,13 @@ sequenceDiagram
 
 `/stop` 由 TaskRunner 在控制事件事务中先设置 stop_requested=1，再按操作的实际提交阶段处理：
 
-| 当时的 start 操作 | TaskRunner 动作 | 目录占用 |
-| --- | --- | --- |
-| 尚无 operation，包括 ensureThread 在途 | run -> stopped；迟到的 thread 结果只保存关联，不发起 turn | 释放，前提是没有其他已发送执行 |
-| prepared，尚未发送 | CAS prepared -> cancelled；run -> stopped；相关补充不再发送 | 释放 |
-| sending / uncertain，尚无 turn ID | run -> stopping/uncertain，保留 start_operation_id 等关联证据 | 继续占用 |
-| 已确认活动 turn ID | run -> stopping，准备并发送 interrupt | 收到实际终态前不释放 |
-| 已收到明确终态 | 保留真实 completed/failed/stopped；不覆盖成假停止 | 已释放 |
+| 当时的 start 操作                      | TaskRunner 动作                                               | 目录占用                       |
+| -------------------------------------- | ------------------------------------------------------------- | ------------------------------ |
+| 尚无 operation，包括 ensureThread 在途 | run -> stopped；迟到的 thread 结果只保存关联，不发起 turn     | 释放，前提是没有其他已发送执行 |
+| prepared，尚未发送                     | CAS prepared -> cancelled；run -> stopped；相关补充不再发送   | 释放                           |
+| sending / uncertain，尚无 turn ID      | run -> stopping/uncertain，保留 start_operation_id 等关联证据 | 继续占用                       |
+| 已确认活动 turn ID                     | run -> stopping，准备并发送 interrupt                         | 收到实际终态前不释放           |
+| 已收到明确终态                         | 保留真实 completed/failed/stopped；不覆盖成假停止             | 已释放                         |
 
 started 或成功响应到达后，无论当前 run 是 starting、stopping 还是 uncertain，都按 §4.3 关联规则确认 turn。stop_requested=1 时保持 stopping，马上提交 interrupt；重复确认不能生成重复 interrupt，使用同一个未结束的中断操作。
 
@@ -534,16 +539,16 @@ started 或成功响应到达后，无论当前 run 是 starting、stopping 还�
 
 SessionManager 只报告会话载入结果并维护 session 可用性；**所有 run 终态和目录释放都由 TaskRunner 执行**。载入结果同样入 EventDispatcher，不能在 promise catch 中另行改状态。
 
-| 错误 / 证据 | SessionManager | TaskRunner 收尾 |
-| --- | --- | --- |
-| thread/resume 明确不存在或不可访问，尚未发 turn/start | session -> unavailable | starting -> failed，取消未发操作，保留输入及错误，释放目录并调度下一项 |
-| 返回 cwd 与冻结 cwd 不一致，且核对无活动执行 | session -> unavailable | 同上；不使用错误目录继续执行 |
-| 首次 thread/start 明确失败，尚无 turn/start | 保留本地 session，按是否可重试记录错误 | run -> failed，释放目录；不会自动换配置重试任务 |
-| ensureThread 超时/连接失败，已有 thread 是否在执行无法确认 | 保留关联和错误 | 若确认没有提交/恢复任何执行则 failed；否则 uncertain，保留目录直到核对 |
-| turn/start 明确返回“未创建执行”的拒绝 | session 一般不变 | starting -> failed；如 stop 已先处理且确认无执行则 stopped；operation -> rejected，释放目录 |
-| turn/start 已 sending 后超时、连接中断或模糊内部错误 | session 不因单次 RPC 超时被删除 | operation/run -> uncertain，保留目录；查历史或清理进程后收尾 |
-| started/已接收证据先到，之后收到错误 | 不变 | 不将它当作启动前失败；以对应 turn 实际状态核对，避免提前释放 |
-| run 已被停止后载入失败/成功才返回 | 更新会话关联或可用性即可 | 保留 stopped，不恢复 starting，不发送新 turn，也不重复释放 |
+| 错误 / 证据                                                | SessionManager                         | TaskRunner 收尾                                                                             |
+| ---------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------- |
+| thread/resume 明确不存在或不可访问，尚未发 turn/start      | session -> unavailable                 | starting -> failed，取消未发操作，保留输入及错误，释放目录并调度下一项                      |
+| 返回 cwd 与冻结 cwd 不一致，且核对无活动执行               | session -> unavailable                 | 同上；不使用错误目录继续执行                                                                |
+| 首次 thread/start 明确失败，尚无 turn/start                | 保留本地 session，按是否可重试记录错误 | run -> failed，释放目录；不会自动换配置重试任务                                             |
+| ensureThread 超时/连接失败，已有 thread 是否在执行无法确认 | 保留关联和错误                         | 若确认没有提交/恢复任何执行则 failed；否则 uncertain，保留目录直到核对                      |
+| turn/start 明确返回“未创建执行”的拒绝                      | session 一般不变                       | starting -> failed；如 stop 已先处理且确认无执行则 stopped；operation -> rejected，释放目录 |
+| turn/start 已 sending 后超时、连接中断或模糊内部错误       | session 不因单次 RPC 超时被删除        | operation/run -> uncertain，保留目录；查历史或清理进程后收尾                                |
+| started/已接收证据先到，之后收到错误                       | 不变                                   | 不将它当作启动前失败；以对应 turn 实际状态核对，避免提前释放                                |
+| run 已被停止后载入失败/成功才返回                          | 更新会话关联或可用性即可               | 保留 stopped，不恢复 starting，不发送新 turn，也不重复释放                                  |
 
 每个失败收尾事务同时记录 operation 结果、run 终态、错误及原始展示快照。数据库部分唯一索引随状态退出占用集合自动释放 cwd；调度唤醒在提交后入序。读历史发现未完成的旧 turn，或 thread/resume 可能触发恢复时，不适用“确认未启动”的失败分支。
 
@@ -551,11 +556,11 @@ SessionManager 只报告会话载入结果并维护 session 可用性；**所有
 
 恢复不能只发送通用续跑语句。TaskRunner 对目标 run 的每条已绑定 initial/supplement，按 arrival_event_seq 结合 operation_inputs、operations 和 Codex clientId 证据生成输入清单：
 
-| 输入分类 | 判定 | `/continue` 行为 |
-| --- | --- | --- |
-| 确认已接收 | 对应 start/steer 成功响应，或历史出现对应 operation.id 的 clientId | 不作为未送达消息重发，使用已有上下文 |
-| 确认未发送 | 没有关联操作，或只有 prepared/cancelled；或明确保证未接收的 rejected 且没有其他不明尝试 | 在用户确认继续时，按原顺序原文纳入恢复输入，并写入新 operation_inputs |
-| 提交结果不明 | 任一 sending/uncertain 尝试尚未排除；历史缺失/不完整不能证明未收到 | 保持待确认，展示具体消息和原因；不越过它续跑，也不自动重发 |
+| 输入分类     | 判定                                                                                    | `/continue` 行为                                                      |
+| ------------ | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| 确认已接收   | 对应 start/steer 成功响应，或历史出现对应 operation.id 的 clientId                      | 不作为未送达消息重发，使用已有上下文                                  |
+| 确认未发送   | 没有关联操作，或只有 prepared/cancelled；或明确保证未接收的 rejected 且没有其他不明尝试 | 在用户确认继续时，按原顺序原文纳入恢复输入，并写入新 operation_inputs |
+| 提交结果不明 | 任一 sending/uncertain 尝试尚未排除；历史缺失/不完整不能证明未收到                      | 保持待确认，展示具体消息和原因；不越过它续跑，也不自动重发            |
 
 多次尝试优先排除仍可能执行的重复尝试；不能仅因另一次 accepted 就忽略一次不明提交。新恢复 operation 的输入顺序是“明确的恢复说明 + 逐条未送达原文”，不能把“只分析，不修改文件”等约束总结掉，也不能只发送通用“继续”。恢复说明要求先遵守这些新增约束再决定后续动作；此前已产生的副作用仍无法回滚。
 
@@ -588,18 +593,18 @@ erDiagram
   runs ||--o{ deliveries : renders
 ```
 
-| 表 | 核心字段与用途 |
-| --- | --- |
-| `endpoints` | tenant/chat/root 唯一入口；thread 别名；当前 session 指针。复合外键禁止指向其他入口的 session |
-| `sessions` | endpoint、项目名、冻结后的 cwd、Codex thread ID；不保存模型聊天历史 |
-| `domain_events` | 输入、Codex 关键事件、RPC 结果、发送许可的统一序号、process/server epoch、待应用载荷与应用标记；不存逐 token 日志 |
-| `runs` | 调度状态、queue_seq、当前 turn ID、start_operation_id、stop_requested、恢复来源状态、原始事实快照和最终正文 |
-| `inbox` | message 唯一键、arrival_event_seq、sender、原始输入、不可变的 session/run/input_role/bound_at、处理状态 |
-| `operations` | 提交阶段含 cancelled；当前尝试的 turn 基线与绑定结果；operation ID 对应 clientUserMessageId |
-| `operation_inputs` | operation 到原始 inbox 输入的多对多关系及输入序号；支持合并启动、补充及恢复尝试的逐条核对 |
-| `requests` | 服务端反向 RPC，按 epoch + 原始 ID 唯一；请求范围、预备响应、响应者和状态 |
-| `request_answers` | request + question 唯一，保障每题首个有效答案生效 |
-| `deliveries` | desired_snapshot_json/desired_revision 为原始展示意图；rendered_json/revision/state/error 为独立渲染结果；另存网络投递版本、UUID 和 generation |
+| 表                 | 核心字段与用途                                                                                                                                 |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `endpoints`        | tenant/chat/root 唯一入口；thread 别名；当前 session 指针。复合外键禁止指向其他入口的 session                                                  |
+| `sessions`         | endpoint、项目名、冻结后的 cwd、Codex thread ID；不保存模型聊天历史                                                                            |
+| `domain_events`    | 输入、Codex 关键事件、RPC 结果、发送许可的统一序号、process/server epoch、待应用载荷与应用标记；不存逐 token 日志                              |
+| `runs`             | 调度状态、queue_seq、当前 turn ID、start_operation_id、stop_requested、恢复来源状态、原始事实快照和最终正文                                    |
+| `inbox`            | message 唯一键、arrival_event_seq、sender、原始输入、不可变的 session/run/input_role/bound_at、处理状态                                        |
+| `operations`       | 提交阶段含 cancelled；当前尝试的 turn 基线与绑定结果；operation ID 对应 clientUserMessageId                                                    |
+| `operation_inputs` | operation 到原始 inbox 输入的多对多关系及输入序号；支持合并启动、补充及恢复尝试的逐条核对                                                      |
+| `requests`         | 服务端反向 RPC，按 epoch + 原始 ID 唯一；请求范围、预备响应、响应者和状态                                                                      |
+| `request_answers`  | request + question 唯一，保障每题首个有效答案生效                                                                                              |
+| `deliveries`       | desired_snapshot_json/desired_revision 为原始展示意图；rendered_json/revision/state/error 为独立渲染结果；另存网络投递版本、UUID 和 generation |
 
 群话题 endpoint 只在首次建立时创建一个 session，此后不接受 `/new`。私聊 endpoint 可以有多个 session，通过 `current_session_id` 选中。绑定检查和插入处于同一事务。
 
@@ -611,17 +616,17 @@ operations.source_message_seq 仅记录触发操作的消息（例如 `/continue
 
 ### 6.2 约束与事务
 
-| 约束 | 实现 |
-| --- | --- |
-| 一条飞书消息仅入库一次 | `UNIQUE(tenant_key,message_id)`；事件 ID 辅助诊断，不作为唯一业务键 |
-| 输入和 Codex 控制事件不互相越过 | 唯一消费者读取 domain_events 最小 pending seq；消息与对应事件同事务插入 |
-| 已绑定输入不能变成其他任务 | inbox_binding_immutable 触发器阻止修改 bound_at 非空行的 endpoint/session/run/input_role |
-| 一个 session 只有一个未结束/待恢复 run | `runs_one_open_per_session` 部分唯一索引 |
-| 一个 cwd 只有一个占用者 | `runs_one_owner_per_cwd` 覆盖 starting/running/stopping/uncertain |
-| 私聊任务期间不能切换 | `BEGIN IMMEDIATE` 中查询 endpoint 下所有 run，再修改 current_session |
-| 同一请求只发送一次决定 | `UPDATE requests ... WHERE state='pending'`，检查 changes=1 |
-| 同一问题只接受一个答案 | `PRIMARY KEY(request_id,question_id)`，插入前校验问题存在与答案格式 |
-| 同一业务结果只创建一个投递项 | `deliveries.dedupe_key` 唯一，例如 `run:12:main`、`run:12:part:2`、`msg:om_x:reply` |
+| 约束                                   | 实现                                                                                     |
+| -------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 一条飞书消息仅入库一次                 | `UNIQUE(tenant_key,message_id)`；事件 ID 辅助诊断，不作为唯一业务键                      |
+| 输入和 Codex 控制事件不互相越过        | 唯一消费者读取 domain_events 最小 pending seq；消息与对应事件同事务插入                  |
+| 已绑定输入不能变成其他任务             | inbox_binding_immutable 触发器阻止修改 bound_at 非空行的 endpoint/session/run/input_role |
+| 一个 session 只有一个未结束/待恢复 run | `runs_one_open_per_session` 部分唯一索引                                                 |
+| 一个 cwd 只有一个占用者                | `runs_one_owner_per_cwd` 覆盖 starting/running/stopping/uncertain                        |
+| 私聊任务期间不能切换                   | `BEGIN IMMEDIATE` 中查询 endpoint 下所有 run，再修改 current_session                     |
+| 同一请求只发送一次决定                 | `UPDATE requests ... WHERE state='pending'`，检查 changes=1                              |
+| 同一问题只接受一个答案                 | `PRIMARY KEY(request_id,question_id)`，插入前校验问题存在与答案格式                      |
+| 同一业务结果只创建一个投递项           | `deliveries.dedupe_key` 唯一，例如 `run:12:main`、`run:12:part:2`、`msg:om_x:reply`      |
 
 SQL 事务中不允许 HTTP、RPC、文件读写或 `await`。先持久化意图，再执行外部操作，最后持久化结果；不宣称 SQLite 与飞书/Codex 之间存在分布式事务。
 
@@ -641,14 +646,14 @@ SQL 事务中不允许 HTTP、RPC、文件读写或 `await`。先持久化意图
 
 进程若在第 2 步之后、第 3 步之前崩溃，无法仅凭本地记录判断是否已执行。恢复通过 thread/turn/items 中的 ID 与 `userMessage.clientId` 核对；没有证据就保持待确认，不将超时当作未送达。
 
-| 崩溃位置 | 恢复方式 |
-| --- | --- |
-| inbox/control event 已提交，尚未应用绑定 | 旧 input 及事件标记 recovery_required，提示重新提交，不按恢复后的当前选择补绑定；没有已完成事务就没有绑定证据 |
-| run/投递意图已提交，inbox 已 handled | 重画状态；run 转 interrupted，排队任务也不自动重启 |
-| operation prepared/cancelled，尚未 sending | 按 operation_inputs 归为确认未发送；中断任务显式继续时合并原文，主动停止的任务不自动续跑 |
-| operation sending，响应丢失 | 历史核对，不盲重试；已确认终态则回填 |
-| 审批 responding/sent，确认丢失 | 同 epoch 核对 resolved/执行状态；新 epoch 原请求过期，不重放同意 |
-| 卡片发送成功、保存 message ID 前崩溃 | 使用同 UUID 重试/核对，不能换 UUID 直接再发 |
+| 崩溃位置                                   | 恢复方式                                                                                                      |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| inbox/control event 已提交，尚未应用绑定   | 旧 input 及事件标记 recovery_required，提示重新提交，不按恢复后的当前选择补绑定；没有已完成事务就没有绑定证据 |
+| run/投递意图已提交，inbox 已 handled       | 重画状态；run 转 interrupted，排队任务也不自动重启                                                            |
+| operation prepared/cancelled，尚未 sending | 按 operation_inputs 归为确认未发送；中断任务显式继续时合并原文，主动停止的任务不自动续跑                      |
+| operation sending，响应丢失                | 历史核对，不盲重试；已确认终态则回填                                                                          |
+| 审批 responding/sent，确认丢失             | 同 epoch 核对 resolved/执行状态；新 epoch 原请求过期，不重放同意                                              |
+| 卡片发送成功、保存 message ID 前崩溃       | 使用同 UUID 重试/核对，不能换 UUID 直接再发                                                                   |
 
 启动扫描先隔离旧 process_epoch 的 pending 事件：用户命令和发送许可不重放；旧 Codex 事实载荷仅作为恢复核对证据，不能当作新 epoch 的活动事件。已绑定 supplement 保留原 run，通过 operation_inputs 逐条分类；未绑定消息提示重新提交。只读帮助可以重新生成回复。旧事件移为 recovery_required 后才消费新进程的事件，不能用不同 FIFO 绕过尚未处理的旧记录。
 
@@ -719,14 +724,14 @@ Pino 日志固定带 `endpointId/sessionId/runId/messageId/operationId/serverEpo
 
 ## 10. 实施顺序
 
-| 阶段 | 交付物 | 验证出口 |
-| --- | --- | --- |
-| 1 | 配置、SQLite migration、Store、EventDispatcher | 统一顺序、不可变绑定、订阅释放；业务事务无渲染和外部 I/O |
-| 2 | CodexAppServer 生命周期、CodexRpcEngine 的 stdio 协议与控制方法、生成类型 | 幂等启动/停止、双向 RPC、握手、反向审批、超时、EOF 与重启 epoch |
-| 3 | SessionManager 多会话管理、飞书入口归一化、inbox 与 MessageRouter | 私聊切换限制、多人话题、会话关联恢复、重复消息与 root/thread 解析 |
-| 4 | TaskRunner 的轮次状态、目录调度、steer、审批 CAS、stop/continue | 同目录互斥、跨目录并发、执行结束竞争、异常恢复 |
-| 5 | 纯函数 LarkCardRenderer、LarkTransport 内部持久投递 worker | 纯渲染无 I/O、渲染失败隔离、快照版本 CAS、节流与 API 重试 |
-| 6 | systemd 部署说明和真实联调 | spec 的 A-01 至 A-14，及下面的故障注入场景 |
+| 阶段 | 交付物                                                                    | 验证出口                                                          |
+| ---- | ------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| 1    | 配置、SQLite migration、Store、EventDispatcher                            | 统一顺序、不可变绑定、订阅释放；业务事务无渲染和外部 I/O          |
+| 2    | CodexAppServer 生命周期、CodexRpcEngine 的 stdio 协议与控制方法、生成类型 | 幂等启动/停止、双向 RPC、握手、反向审批、超时、EOF 与重启 epoch   |
+| 3    | SessionManager 多会话管理、飞书入口归一化、inbox 与 MessageRouter         | 私聊切换限制、多人话题、会话关联恢复、重复消息与 root/thread 解析 |
+| 4    | TaskRunner 的轮次状态、目录调度、steer、审批 CAS、stop/continue           | 同目录互斥、跨目录并发、执行结束竞争、异常恢复                    |
+| 5    | 纯函数 LarkCardRenderer、LarkTransport 内部持久投递 worker                | 纯渲染无 I/O、渲染失败隔离、快照版本 CAS、节流与 API 重试         |
+| 6    | systemd 部署说明和真实联调                                                | spec 的 A-01 至 A-14，及下面的故障注入场景                        |
 
 不在开始时搭完整框架。先用模拟传输打通状态和事务，再接真实飞书及 Codex；首版测试使用 `node:test` 和 `node:assert/strict`，不新增测试框架。
 
@@ -736,13 +741,13 @@ Pino 日志固定带 `endpointId/sessionId/runId/messageId/operationId/serverEpo
 
 以下五组为本轮设计修订的必测回归，不能只测试两个模块各自 FIFO：
 
-| 对应问题 | 可控执行顺序 | 断言 |
-| --- | --- | --- |
-| P1 输入归属 | 暂停统一消费者，先入 input 再入 completed；恢复消费。另测反向顺序 | 前者绑定旧 run 且不得新建 run，后者才新建轮次；绑定字段不可改；入口解析延迟不允许 completed 越过 |
-| P1 启动中停止 | stop 在 prepared 时发生；另测 sending -> stop -> started，丢弃 start RPC 响应 | 前者 cancelled 且 stdin 没有执行帧；后者绑定 turn、保留 stopping 并生成一次 interrupt；迟到线程载入回调不能复活任务 |
-| P1 补充恢复 | 已接收 initial，未发送“只分析，不修改文件”，另有 sending 结果不明输入 | 未发约束原文进入确认后的恢复 input；不明输入阻止自动续跑，历史没查到不能当作未发送 |
-| P2 启动失败收尾 | resume 不存在、cwd 错误、明确拒绝 start，以及 start 超时对照 | 明确无执行者 failed 并允许同 cwd 下一项 starting；超时保留 uncertain 和目录；已停止的 run 不被迟到失败改写 |
-| P2 渲染隔离 | completed 状态/快照提交后，让视图构建、分片、渲染分别抛错；再用旧版本渲染结果回写 | run 保持 completed、目录已释放、原快照仍在；只记录 render_error；过期渲染 CAS 更新零行 |
+| 对应问题        | 可控执行顺序                                                                      | 断言                                                                                                                |
+| --------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| P1 输入归属     | 暂停统一消费者，先入 input 再入 completed；恢复消费。另测反向顺序                 | 前者绑定旧 run 且不得新建 run，后者才新建轮次；绑定字段不可改；入口解析延迟不允许 completed 越过                    |
+| P1 启动中停止   | stop 在 prepared 时发生；另测 sending -> stop -> started，丢弃 start RPC 响应     | 前者 cancelled 且 stdin 没有执行帧；后者绑定 turn、保留 stopping 并生成一次 interrupt；迟到线程载入回调不能复活任务 |
+| P1 补充恢复     | 已接收 initial，未发送“只分析，不修改文件”，另有 sending 结果不明输入             | 未发约束原文进入确认后的恢复 input；不明输入阻止自动续跑，历史没查到不能当作未发送                                  |
+| P2 启动失败收尾 | resume 不存在、cwd 错误、明确拒绝 start，以及 start 超时对照                      | 明确无执行者 failed 并允许同 cwd 下一项 starting；超时保留 uncertain 和目录；已停止的 run 不被迟到失败改写          |
+| P2 渲染隔离     | completed 状态/快照提交后，让视图构建、分片、渲染分别抛错；再用旧版本渲染结果回写 | run 保持 completed、目录已释放、原快照仍在；只记录 render_error；过期渲染 CAS 更新零行                              |
 
 - **数据库**：重复 message 插入失败；同 session 两个 open run、同 cwd 两个 owner 被唯一索引拒绝；不同 cwd 可同时占用；审批条件更新和答案唯一键只允许一个赢家。
 - **SessionManager**：多会话入口隔离、当前会话选择、私聊运行期间 `/use` 限制、群话题唯一绑定、并发 ensureThread 合并、恢复仅重建关联而不执行任务。

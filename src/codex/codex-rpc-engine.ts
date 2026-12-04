@@ -85,16 +85,22 @@ export class CodexRpcEngine {
   ) {}
 
   private endpoint(): CodexEndpoint {
-    if (this.codexEndpoint) return this.codexEndpoint;
+    if (this.codexEndpoint) {
+      return this.codexEndpoint;
+    }
     const config = this.endpointConfig();
     this.serverEpoch = config.serverEpoch;
     const endpoint = createCodexEndpoint(config, {
       onOpen: () => this.initialize(endpoint),
       onFrame: (frame) => {
-        if (this.codexEndpoint === endpoint) this.handleMessage(frame);
+        if (this.codexEndpoint === endpoint) {
+          this.handleMessage(frame);
+        }
       },
       onClose: (error) => {
-        if (this.codexEndpoint === endpoint) this.onClose(error);
+        if (this.codexEndpoint === endpoint) {
+          this.onClose(error);
+        }
       },
     });
     this.codexEndpoint = endpoint;
@@ -102,7 +108,9 @@ export class CodexRpcEngine {
   }
 
   async connect(): Promise<void> {
-    if (this.connecting) return this.connecting;
+    if (this.connecting) {
+      return this.connecting;
+    }
     this.disconnected = false;
     this.connecting = this.connectEndpoint().finally(() => {
       this.connecting = undefined;
@@ -116,7 +124,9 @@ export class CodexRpcEngine {
       this.codexEndpoint = undefined;
       this.clearRequests(new CodexGatewayError('Codex server epoch changed'));
       await previous.disconnect();
-      if (this.disconnected) throw new CodexGatewayError('Codex connection closed');
+      if (this.disconnected) {
+        throw new CodexGatewayError('Codex connection closed');
+      }
     }
     await this.endpoint().connect();
   }
@@ -211,9 +221,13 @@ export class CodexRpcEngine {
   }
 
   private handleClientResponse(payload: z.infer<typeof rpcMessageSchema>): void {
-    if (typeof payload.id !== 'number') return;
+    if (typeof payload.id !== 'number') {
+      return;
+    }
     const pending = this.pendingRequests.get(payload.id);
-    if (!pending) return;
+    if (!pending) {
+      return;
+    }
     clearTimeout(pending.timeout);
     this.pendingRequests.delete(payload.id);
     if (payload.error !== undefined) {
@@ -265,15 +279,18 @@ export class CodexRpcEngine {
       throw new CodexGatewayError('Codex server epoch changed');
     }
     const result = await this.requestForResponse(method, params);
-    if (this.ready().endpoint !== endpoint)
+    if (this.ready().endpoint !== endpoint) {
       throw new CodexGatewayError('Codex server epoch changed');
+    }
     return { result, serverEpoch };
   }
 
   private handleServerRequest(requestId: RpcId, methodName: string, params: unknown): void {
     const endpoint = this.codexEndpoint;
     const serverEpoch = this.serverEpoch;
-    if (!endpoint || !serverEpoch || this.disconnected) return;
+    if (!endpoint || !serverEpoch || this.disconnected) {
+      return;
+    }
     const method = requestSchema.safeParse(methodName);
     if (!method.success) {
       this.logger.warn({ method: methodName, serverEpoch }, 'Unsupported Codex server request');
@@ -289,7 +306,9 @@ export class CodexRpcEngine {
         );
       return;
     }
-    if (this.pendingServerRequests.has(requestId)) return;
+    if (this.pendingServerRequests.has(requestId)) {
+      return;
+    }
     this.pendingServerRequests.set(requestId, 'pending');
     this.dispatch({
       eventType: EventType['codex.request'],
@@ -304,7 +323,9 @@ export class CodexRpcEngine {
 
   private handleNotification(methodName: string, params: unknown): void {
     const serverEpoch = this.serverEpoch;
-    if (!this.codexEndpoint || !serverEpoch || this.disconnected) return;
+    if (!this.codexEndpoint || !serverEpoch || this.disconnected) {
+      return;
+    }
     const method = notificationSchema.safeParse(methodName);
     if (!method.success) {
       if (
@@ -378,7 +399,9 @@ export class CodexRpcEngine {
       ephemeral: false,
     } satisfies ThreadStartParams);
     const { thread } = parse(z.object({ thread: threadSchema }), result, 'thread/start');
-    if (thread.cwd !== cwd) throw new CodexProtocolError('thread/start returned a different cwd');
+    if (thread.cwd !== cwd) {
+      throw new CodexProtocolError('thread/start returned a different cwd');
+    }
     return { serverEpoch, threadId: thread.id, cwd: thread.cwd, name: thread.name ?? null };
   }
 
@@ -387,8 +410,9 @@ export class CodexRpcEngine {
       threadId,
     } satisfies ThreadResumeParams);
     const { thread } = parse(z.object({ thread: threadSchema }), result, 'thread/resume');
-    if (thread.id !== threadId)
+    if (thread.id !== threadId) {
       throw new CodexProtocolError('thread/resume returned a different thread');
+    }
     return { serverEpoch, threadId: thread.id, cwd: thread.cwd, name: thread.name ?? null };
   }
 
@@ -417,8 +441,9 @@ export class CodexRpcEngine {
     input: readonly TurnInput[],
     operationId: string,
   ): Promise<TurnReference> {
-    if (this.steeringThreads.has(threadId))
+    if (this.steeringThreads.has(threadId)) {
       throw new CodexGatewayError('A turn/steer request is already pending for this thread');
+    }
     parse(z.string().min(1), operationId, 'turn/steer operationId');
     this.steeringThreads.add(threadId);
     try {
@@ -429,8 +454,9 @@ export class CodexRpcEngine {
         clientUserMessageId: operationId,
       } satisfies TurnSteerParams);
       const { turnId } = parse(z.object({ turnId: z.string().min(1) }), result, 'turn/steer');
-      if (turnId !== expectedTurnId)
+      if (turnId !== expectedTurnId) {
         throw new CodexProtocolError('turn/steer returned a different turn');
+      }
       return { serverEpoch, threadId, turnId };
     } finally {
       this.steeringThreads.delete(threadId);
@@ -456,8 +482,9 @@ export class CodexRpcEngine {
       result,
       'thread/read',
     );
-    if (response.thread.id !== threadId)
+    if (response.thread.id !== threadId) {
       throw new CodexProtocolError('thread/read returned a different thread');
+    }
     if (response.thread.historyMode === 'paginated') {
       response.thread.turns = await this.readPages(
         'thread/turns/list',
@@ -471,7 +498,9 @@ export class CodexRpcEngine {
       );
     }
     for (const turn of response.thread.turns) {
-      if (turn.itemsView === 'full') continue;
+      if (turn.itemsView === 'full') {
+        continue;
+      }
       const entries = await this.readPages(
         'thread/items/list',
         {
@@ -506,21 +535,27 @@ export class CodexRpcEngine {
       );
       values.push(...page.data);
       cursor = page.nextCursor;
-      if (cursor !== null && cursors.has(cursor))
+      if (cursor !== null && cursors.has(cursor)) {
         throw new CodexProtocolError(`Repeated ${method} cursor`);
-      if (cursor !== null) cursors.add(cursor);
+      }
+      if (cursor !== null) {
+        cursors.add(cursor);
+      }
     } while (cursor !== null);
     return values;
   }
 
   async respond(serverEpoch: string, requestId: RpcId, response: unknown): Promise<void> {
     const current = this.ready();
-    if (serverEpoch !== current.serverEpoch)
+    if (serverEpoch !== current.serverEpoch) {
       throw new CodexGatewayError('Cannot respond to an old Codex server epoch');
-    if (this.pendingServerRequests.get(requestId) !== 'pending')
+    }
+    if (this.pendingServerRequests.get(requestId) !== 'pending') {
       throw new CodexProtocolError('Codex server request is not pending');
-    if (response === undefined)
+    }
+    if (response === undefined) {
       throw new CodexProtocolError('Codex server response must have a result');
+    }
     // Consume before writing: a failed write may already have reached Codex and must not be replayed.
     this.pendingServerRequests.set(requestId, 'responding');
     await current.endpoint.sendFrame(JSON.stringify({ id: requestId, result: response }));

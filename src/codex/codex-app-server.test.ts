@@ -10,6 +10,7 @@ import { App } from '../app';
 import { CodexRpcEngine } from './codex-rpc-engine';
 import type { Config } from '../config';
 import { CodexAppServer } from './codex-app-server';
+import { LarkTransport } from '../lark/lark';
 
 async function fixture(t: TestContext, mode = 'normal', transport?: Config['codexTransport']) {
   const dir = await mkdtemp(join(tmpdir(), 'codex-app-server-'));
@@ -64,8 +65,9 @@ if (url === 'stdio://') {
   const config: Config = {
     defaultWorkspace: dir,
     projects: [],
-    larkAppId: '',
-    larkAppSecret: '',
+    databasePath: join(dir, 'dracula.sqlite'),
+    larkAppId: 'app-id',
+    larkAppSecret: 'app-secret',
     codexBin: bin,
     codexTransport: transport,
   };
@@ -92,7 +94,9 @@ async function eventually(check: () => void | Promise<void>): Promise<void> {
       await check();
       return;
     } catch (error) {
-      if (Date.now() >= deadline) throw error;
+      if (Date.now() >= deadline) {
+        throw error;
+      }
       await delay(10);
     }
   }
@@ -110,7 +114,9 @@ void test('stdio supports sequential start/stop and rejects overlapping lifecycl
   const endpoint = server.endpoint();
   assert.equal(endpoint.kind, 'stdio');
   assert.ok(endpoint.serverEpoch);
-  if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+  if (endpoint.kind !== 'stdio') {
+    assert.fail('Expected stdio endpoint');
+  }
   const [ready] = await once(endpoint.stdout, 'data');
   assert.equal(String(ready), 'ready\n');
   const { pid, args } = await started(record);
@@ -136,7 +142,9 @@ for (const mode of ['normal', 'colored']) {
     await server.start();
     const endpoint = server.endpoint();
     assert.equal(endpoint.kind, 'websocket');
-    if (endpoint.kind !== 'websocket') assert.fail('Expected websocket endpoint');
+    if (endpoint.kind !== 'websocket') {
+      assert.fail('Expected websocket endpoint');
+    }
     const url = new URL(endpoint.url);
     assert.equal(url.hostname, '127.0.0.1');
     assert.ok(Number(url.port) > 0);
@@ -161,7 +169,9 @@ void test('stdio buffers initial output until its consumer attaches', async (t) 
   });
   await delay(100);
   const endpoint = server.endpoint();
-  if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+  if (endpoint.kind !== 'stdio') {
+    assert.fail('Expected stdio endpoint');
+  }
   const [data] = await once(endpoint.stdout, 'data', { signal: AbortSignal.timeout(1000) });
   assert.equal(String(data), 'ready\n');
 });
@@ -170,7 +180,9 @@ void test('websocket endpoint survives later stderr and expires when its process
   const { server, record } = await fixture(t, 'normal', 'websocket');
   await server.start();
   const endpoint = server.endpoint();
-  if (endpoint.kind !== 'websocket') assert.fail('Expected websocket endpoint');
+  if (endpoint.kind !== 'websocket') {
+    assert.fail('Expected websocket endpoint');
+  }
   const url = new URL(endpoint.url);
   const noisy = createConnection({ host: url.hostname, port: Number(url.port) });
   try {
@@ -220,7 +232,9 @@ void test('unexpected exit invalidates the endpoint and permits manual restart',
   const { server, record } = await fixture(t);
   await server.start();
   const endpoint = server.endpoint();
-  if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+  if (endpoint.kind !== 'stdio') {
+    assert.fail('Expected stdio endpoint');
+  }
   await once(endpoint.stdout, 'data');
   const { pid } = await started(record);
   const closed = once(endpoint.stdout, 'close');
@@ -249,7 +263,9 @@ void test('stop kills a process that ignores SIGTERM', { timeout: 7000 }, async 
   const { server, record } = await fixture(t, 'ignore-term');
   await server.start();
   const endpoint = server.endpoint();
-  if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+  if (endpoint.kind !== 'stdio') {
+    assert.fail('Expected stdio endpoint');
+  }
   await once(endpoint.stdout, 'data');
   const { pid } = await started(record);
   await server.stop();
@@ -261,11 +277,16 @@ for (const action of ['stop', 'exit'] as const) {
     const { server } = await fixture(t, 'descendant');
     await server.start();
     const endpoint = server.endpoint();
-    if (endpoint.kind !== 'stdio') assert.fail('Expected stdio endpoint');
+    if (endpoint.kind !== 'stdio') {
+      assert.fail('Expected stdio endpoint');
+    }
     const [data] = await once(endpoint.stdout, 'data');
     const { descendantPid } = JSON.parse(String(data)) as { descendantPid: number };
-    if (action === 'stop') await server.stop();
-    else endpoint.stdin.write('exit');
+    if (action === 'stop') {
+      await server.stop();
+    } else {
+      endpoint.stdin.write('exit');
+    }
     await eventually(() => {
       assertExited(descendantPid);
       assert.throws(() => server.endpoint(), /not ready/i);
@@ -285,13 +306,19 @@ void test('App connects after process start and disconnects before stopping the 
   t.mock.method(CodexRpcEngine.prototype, 'disconnect', async () => {
     calls.push('disconnect');
   });
+  t.mock.method(LarkTransport.prototype, 'start', async () => {
+    calls.push('larkStart');
+  });
+  t.mock.method(LarkTransport.prototype, 'stop', async () => {
+    calls.push('larkStop');
+  });
   t.mock.method(CodexAppServer.prototype, 'stop', async () => {
     calls.push('stop');
   });
   const app = new App(config);
   await app.start();
   await app.stop();
-  assert.deepEqual(calls, ['start', 'connect', 'disconnect', 'stop']);
+  assert.deepEqual(calls, ['start', 'connect', 'larkStart', 'larkStop', 'disconnect', 'stop']);
 });
 
 void test('App releases RPC and process resources when the handshake fails', async (t) => {
@@ -305,6 +332,12 @@ void test('App releases RPC and process resources when the handshake fails', asy
   });
   t.mock.method(CodexRpcEngine.prototype, 'disconnect', async () => {
     calls.push('disconnect');
+  });
+  t.mock.method(LarkTransport.prototype, 'start', async () => {
+    calls.push('larkStart');
+  });
+  t.mock.method(LarkTransport.prototype, 'stop', async () => {
+    calls.push('larkStop');
   });
   t.mock.method(CodexAppServer.prototype, 'stop', async () => {
     calls.push('stop');

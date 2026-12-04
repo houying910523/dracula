@@ -35,7 +35,9 @@ class ProcessRunner {
   }
 
   endpoint(): CodexEndpointConfig {
-    if (!this.endpointConfig) throw new Error('CodexAppServer is not ready');
+    if (!this.endpointConfig) {
+      throw new Error('CodexAppServer is not ready');
+    }
     return this.endpointConfig;
   }
 
@@ -94,7 +96,9 @@ class ProcessRunner {
   async terminate(): Promise<void> {
     this.endpointConfig = undefined;
     const child = this.child;
-    if (!child) return;
+    if (!child) {
+      return;
+    }
     const timeout = setTimeout(() => signalGroup(child, 'SIGKILL'), 3000);
     try {
       signalGroup(child, 'SIGTERM');
@@ -112,8 +116,12 @@ export class CodexAppServer {
   constructor(private readonly config: Config) {}
 
   async start(): Promise<void> {
-    if (this.changing) throw new Error('CodexAppServer start/stop is in progress');
-    if (this.processRunner?.isReady()) return;
+    if (this.changing) {
+      throw new Error('CodexAppServer start/stop is in progress');
+    }
+    if (this.processRunner?.isReady()) {
+      return;
+    }
     this.changing = true;
     try {
       await this.processRunner?.terminate();
@@ -125,7 +133,9 @@ export class CodexAppServer {
   }
 
   async stop(): Promise<void> {
-    if (this.changing) throw new Error('CodexAppServer start/stop is in progress');
+    if (this.changing) {
+      throw new Error('CodexAppServer start/stop is in progress');
+    }
     this.changing = true;
     try {
       if (this.processRunner) {
@@ -138,7 +148,9 @@ export class CodexAppServer {
   }
 
   endpoint(): CodexEndpointConfig {
-    if (!this.processRunner) throw new Error('CodexAppServer is not ready');
+    if (!this.processRunner) {
+      throw new Error('CodexAppServer is not ready');
+    }
     return this.processRunner.endpoint();
   }
 
@@ -197,10 +209,14 @@ export class CodexAppServer {
 }
 
 function signalGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
-  if (!child.pid) return;
+  if (!child.pid) {
+    return;
+  }
   try {
     process.kill(-child.pid, signal);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+      throw error;
+    }
   }
 }

@@ -1,0 +1,286 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { test, type TestContext } from 'node:test';
+import type { Config } from '../config';
+import { EventType, type XEvent } from '../event/types';
+import { Store } from '../store/store';
+import * as renderer from './lark-card-renderer';
+import { createLarkTrigger, LarkTransport, normalizeLarkMessage } from './lark';
+import type { LarkMessageEvent, LarkTrigger } from './types';
+
+const config: Config = {
+  defaultWorkspace: '/tmp',
+  projects: [],
+  databasePath: ':memory:',
+  larkAppId: 'app-id',
+  larkAppSecret: 'app-secret',
+  codexBin: 'codex',
+};
+
+function fixture(t: TestContext) {
+  const database = new DatabaseSync(':memory:');
+  const store = new Store(database, 'process-1');
+  t.after(() => database.close());
+  return { database, store };
+}
+
+function event(overrides: Partial<LarkMessageEvent> = {}): LarkMessageEvent {
+  return {
+    event_id: 'event-1',
+    tenant_key: 'tenant-1',
+    sender: {
+      sender_type: 'user',
+      sender_id: { open_id: 'sender-open-id' },
+      tenant_key: 'tenant-1',
+    },
+    message: {
+      message_id: 'message-1',
+      create_time: '1',
+      chat_id: 'chat-1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: 'hello' }),
+    },
+    ...overrides,
+  };
+}
+
+function fakeClient() {
+  const calls: unknown[] = [];
+  return {
+    calls,
+    client: {
+      async request(payload: unknown) {
+        calls.push({ method: 'request', payload });
+        return { bot: { open_id: 'bot-open-id' } };
+      },
+      im: {
+        message: {
+          async create(payload: unknown) {
+            calls.push({ method: 'create', payload });
+            return { data: { message_id: 'sent-message-1' } };
+          },
+          async reply(payload: unknown) {
+            calls.push({ method: 'reply', payload });
+            return { data: { message_id: 'reply-message-1', thread_id: 'thread-1' } };
+          },
+          async patch(payload: unknown) {
+            calls.push({ method: 'patch', payload });
+            return {};
+          },
+        },
+      },
+    },
+  };
+}
+
+void test('normalizeLarkMessage accepts any p2p user text message', () => {
+  assert.deepEqual(normalizeLarkMessage('bot-open-id', event(), 10), {
+    tenantKey: 'tenant-1',
+    messageId: 'message-1',
+    eventId: 'event-1',
+    senderOpenId: 'sender-open-id',
+    chatId: 'chat-1',
+    chatType: 'p2p',
+    messageType: 'text',
+    text: 'hello',
+    rootMessageId: undefined,
+    parentMessageId: undefined,
+    threadId: undefined,
+    mentionedBot: false,
+    receivedAt: 10,
+  });
+});
+
+void test('normalizeLarkMessage ignores bot and non-text messages', () => {
+  assert.equal(
+    normalizeLarkMessage(
+      'bot-open-id',
+      event({ sender: { sender_type: 'bot', sender_id: { open_id: 'bot-open-id' } } }),
+    ),
+    undefined,
+  );
+  assert.equal(
+    normalizeLarkMessage(
+      'bot-open-id',
+      event({ message: { ...event().message, message_type: 'image' } }),
+    ),
+    undefined,
+  );
+});
+
+void test('normalizeLarkMessage strips only the current bot mention key', () => {
+  const input = normalizeLarkMessage(
+    'bot-open-id',
+    event({
+      message: {
+        ...event().message,
+        chat_type: 'group',
+        root_id: 'root-1',
+        thread_id: 'thread-1',
+        content: JSON.stringify({ text: '@_user_1 please ask @_user_2' }),
+        mentions: [
+          { key: '@_user_1', id: { open_id: 'bot-open-id' }, name: 'Dracula' },
+          { key: '@_user_2', id: { open_id: 'bob' }, name: 'Bob' },
+        ],
+      },
+    }),
+    20,
+  );
+
+  assert.equal(input?.chatType, 'group');
+  assert.equal(input?.rootMessageId, 'root-1');
+  assert.equal(input?.threadId, 'thread-1');
+  assert.equal(input?.mentionedBot, true);
+  assert.equal(input?.text, 'please ask @_user_2');
+});
+
+void test('createLarkTrigger derives addressable p2p and group topic triggers', () => {
+  const p2p = normalizeLarkMessage('bot-open-id', event(), 1);
+  assert.equal(createLarkTrigger(p2p!)?.kind, 'p2p_message');
+
+  const group = normalizeLarkMessage(
+    'bot-open-id',
+    event({
+      message: {
+        ...event().message,
+        chat_type: 'group',
+        root_id: 'root-1',
+        content: JSON.stringify({ text: 'hello' }),
+      },
+    }),
+    1,
+  );
+  const groupTrigger = createLarkTrigger(group!);
+  assert.equal(groupTrigger?.kind, 'group_topic_message');
+  assert.equal(groupTrigger?.kind === 'group_topic_message' && groupTrigger.mentionedBot, false);
+});
+
+void test('group replies without a resolvable root do not trigger', () => {
+  const input = normalizeLarkMessage(
+    'bot-open-id',
+    event({
+      message: {
+        ...event().message,
+        chat_type: 'group',
+        parent_id: 'parent-1',
+        content: JSON.stringify({ text: '@_user_1 hello' }),
+        mentions: [{ key: '@_user_1', id: { open_id: 'bot-open-id' }, name: 'Dracula' }],
+      },
+    }),
+    1,
+  );
+
+  assert.equal(input?.rootMessageId, undefined);
+  assert.equal(createLarkTrigger(input!), undefined);
+});
+
+void test('acceptMessage fetches bot identity on start and dispatches each new text input once', async (t) => {
+  const { database, store } = fixture(t);
+  const dispatched: XEvent[] = [];
+  const sdk = fakeClient();
+  const transport = new LarkTransport(
+    config,
+    store,
+    {
+      dispatch(input: XEvent) {
+        dispatched.push(input);
+        return dispatched.length;
+      },
+    } as never,
+    renderer,
+    {
+      client: sdk.client,
+      wsClient: { start: async () => {}, close: () => {} },
+    },
+  );
+
+  await transport.start();
+  await transport.acceptMessage(event());
+  await transport.acceptMessage(event());
+
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0]?.eventType, EventType['lark.input.received']);
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM inbox').get()?.count, 1);
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM control_events').get()?.count, 1);
+});
+
+void test('group text without bot mention is dispatched for router binding decision', async (t) => {
+  const { store } = fixture(t);
+  const dispatched: XEvent[] = [];
+  const sdk = fakeClient();
+  const transport = new LarkTransport(
+    config,
+    store,
+    { dispatch: (input: XEvent) => (dispatched.push(input), dispatched.length) } as never,
+    renderer,
+    { client: sdk.client, wsClient: { start: async () => {}, close: () => {} } },
+  );
+  const root = {
+    ...event().message,
+    chat_type: 'group',
+    root_id: 'root-1',
+    content: JSON.stringify({ text: '@_user_1 start' }),
+    mentions: [{ key: '@_user_1', id: { open_id: 'bot-open-id' }, name: 'Dracula' }],
+  } satisfies LarkMessageEvent['message'];
+
+  await transport.start();
+  await transport.acceptMessage(
+    event({
+      event_id: 'event-2',
+      message: {
+        ...root,
+        message_id: 'message-2',
+        content: JSON.stringify({ text: 'continue' }),
+        mentions: [],
+      },
+    }),
+  );
+
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0]?.eventType, EventType['lark.input.received']);
+  assert.equal(
+    (dispatched[0]?.payload as { input?: { mentionedBot?: boolean } }).input?.mentionedBot,
+    false,
+  );
+});
+
+void test('send and patch call the Lark message APIs with card content', async (t) => {
+  const { store } = fixture(t);
+  const sdk = fakeClient();
+  const transport = new LarkTransport(config, store, { dispatch: () => 1 } as never, renderer, {
+    client: sdk.client,
+    wsClient: { start: async () => {}, close: () => {} },
+  });
+  const p2p: LarkTrigger = {
+    kind: 'p2p_message',
+    tenantKey: 'tenant-1',
+    chatId: 'chat-1',
+    senderOpenId: 'alice',
+    messageId: 'message-1',
+  };
+  const topic: LarkTrigger = {
+    kind: 'group_topic_message',
+    tenantKey: 'tenant-1',
+    chatId: 'chat-2',
+    senderOpenId: 'alice',
+    messageId: 'message-2',
+    rootMessageId: 'root-1',
+    mentionedBot: true,
+  };
+
+  assert.deepEqual(await transport.send(p2p, { tag: 'card' }, 'uuid-1'), {
+    messageId: 'sent-message-1',
+    threadId: undefined,
+  });
+  assert.deepEqual(await transport.send(topic, { tag: 'card' }, 'uuid-2'), {
+    messageId: 'reply-message-1',
+    threadId: 'thread-1',
+  });
+  await transport.patch('sent-message-1', { tag: 'updated' });
+
+  assert.deepEqual(
+    sdk.calls.map((call) => (call as { method: string }).method),
+    ['create', 'reply', 'patch'],
+  );
+});

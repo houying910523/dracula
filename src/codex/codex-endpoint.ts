@@ -37,8 +37,12 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
   protected abstract writeFrame(frame: string): Promise<void>;
 
   async connect(): Promise<void> {
-    if (this.connecting) return this.connecting;
-    if (this.connected) return;
+    if (this.connecting) {
+      return this.connecting;
+    }
+    if (this.connected) {
+      return;
+    }
     this.intentionallyClosed = false;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
@@ -59,7 +63,9 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
 
   private async openConnection(): Promise<void> {
     await this.openTransport();
-    if (!this.active) throw new CodexGatewayError('Codex connection closed');
+    if (!this.active) {
+      throw new CodexGatewayError('Codex connection closed');
+    }
     this.connected = true;
   }
 
@@ -77,7 +83,9 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
   }
 
   async sendFrame(frame: string): Promise<void> {
-    if (!this.connected) throw new CodexGatewayError('Codex is not connected');
+    if (!this.connected) {
+      throw new CodexGatewayError('Codex is not connected');
+    }
     try {
       await this.writeFrame(frame);
     } catch (cause) {
@@ -91,7 +99,9 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
   };
 
   protected readonly handleClose = (error: Error): void => {
-    if (!this.active) return;
+    if (!this.active) {
+      return;
+    }
     this.clearConnection();
     void this.closeTransport();
     this.scheduleReconnect();
@@ -104,7 +114,9 @@ abstract class RpcEndpoint<T = CodexEndpointConfig> implements CodexEndpoint {
   }
 
   private scheduleReconnect(): void {
-    if (this.kind !== 'websocket' || this.reconnectTimer || this.intentionallyClosed) return;
+    if (this.kind !== 'websocket' || this.reconnectTimer || this.intentionallyClosed) {
+      return;
+    }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       void this.connect().catch((error: unknown) => {
@@ -140,7 +152,9 @@ class CodexStdioEndpoint extends RpcEndpoint<CodexStdioEndpointConfig> {
 
   protected async closeTransport(): Promise<void> {
     const lines = this.lines;
-    if (!lines || !this.config) return;
+    if (!lines || !this.config) {
+      return;
+    }
     this.lines = undefined;
     lines.off('line', this.handleMessage);
     lines.off('close', this.onClose);
@@ -152,21 +166,28 @@ class CodexStdioEndpoint extends RpcEndpoint<CodexStdioEndpointConfig> {
     stdin.off('finish', this.onClose);
     stdout.off('close', this.onClose);
     const error = new CodexGatewayError('Codex stdio closed');
-    for (const reject of this.writes) reject(error);
+    for (const reject of this.writes) {
+      reject(error);
+    }
     this.writes.clear();
   }
 
   protected async writeFrame(frame: string): Promise<void> {
     const config = this.config;
-    if (!this.lines || !config) throw new CodexGatewayError('Codex stdio is not connected');
+    if (!this.lines || !config) {
+      throw new CodexGatewayError('Codex stdio is not connected');
+    }
     await new Promise<void>((resolve, reject) => {
       this.writes.add(reject);
       try {
         // The write callback waits for flushing, including when write() returns false.
         config.stdin.write(`${frame}\n`, (error?: Error | null) => {
           this.writes.delete(reject);
-          if (error) reject(error);
-          else resolve();
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
         });
       } catch (error) {
         this.writes.delete(reject);
@@ -191,14 +212,20 @@ class CodexWebsocketEndpoint extends RpcEndpoint<CodexWebsocketEndpointConfig> {
     await new Promise<void>((resolve, reject) => {
       ws.once('open', resolve);
       ws.on('message', (payload) => {
-        if (this.ws !== ws) return;
+        if (this.ws !== ws) {
+          return;
+        }
         this.handleMessage(this.toMessageString(payload));
       });
       const close = (error: Error) => {
         reject(error);
-        if (this.ws !== ws) return;
+        if (this.ws !== ws) {
+          return;
+        }
         this.ws = undefined;
-        if (ws.readyState !== WebSocket.CLOSED) ws.terminate();
+        if (ws.readyState !== WebSocket.CLOSED) {
+          ws.terminate();
+        }
         this.handleClose(error);
       };
       ws.on('error', close);
@@ -208,7 +235,9 @@ class CodexWebsocketEndpoint extends RpcEndpoint<CodexWebsocketEndpointConfig> {
 
   protected async closeTransport(): Promise<void> {
     const ws = this.ws;
-    if (!ws) return;
+    if (!ws) {
+      return;
+    }
     this.ws = undefined;
     if (ws.readyState !== WebSocket.CLOSED) {
       await new Promise<void>((resolve) => {
@@ -225,8 +254,11 @@ class CodexWebsocketEndpoint extends RpcEndpoint<CodexWebsocketEndpointConfig> {
     }
     await new Promise<void>((resolve, reject) => {
       ws.send(frame, (error) => {
-        if (error) reject(error);
-        else resolve();
+        if (error) {
+          reject(error);
+        } else {
+          resolve();
+        }
       });
     });
   }

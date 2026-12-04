@@ -15,7 +15,9 @@ export class EventDispatcher {
   private readonly handlers = new Map<EventType, EventHandler>();
 
   dispatch(event: XEvent): number {
-    if (this.disposed) throw new Error('EventDispatcher is disposed');
+    if (this.disposed) {
+      throw new Error('EventDispatcher is disposed');
+    }
 
     const seq = ++this.seq;
     this.queue.push({ ...event, seq });
@@ -24,7 +26,9 @@ export class EventDispatcher {
   }
 
   handle(type: EventType, handler: EventHandler): () => void {
-    if (this.disposed) throw new Error('EventDispatcher is disposed');
+    if (this.disposed) {
+      throw new Error('EventDispatcher is disposed');
+    }
     if (this.handlers.has(type)) {
       throw new Error(`EventDispatcher handler already registered: ${type}`);
     }
@@ -38,8 +42,12 @@ export class EventDispatcher {
   }
 
   start(): void {
-    if (this.disposed) throw new Error('EventDispatcher is disposed');
-    if (this.running) return;
+    if (this.disposed) {
+      throw new Error('EventDispatcher is disposed');
+    }
+    if (this.running) {
+      return;
+    }
 
     this.running = true;
     this.scheduleDrain();
@@ -62,7 +70,9 @@ export class EventDispatcher {
   }
 
   private scheduleDrain(): void {
-    if (!this.running || this.draining) return;
+    if (!this.running || this.draining) {
+      return;
+    }
     this.drainPromise = this.drain();
   }
 
@@ -71,7 +81,9 @@ export class EventDispatcher {
     try {
       while (this.running && this.queue.length > 0) {
         const event = this.queue.shift();
-        if (!event) continue;
+        if (!event) {
+          continue;
+        }
 
         const handler = this.handlers.get(event.eventType);
         if (!handler) {
@@ -90,7 +102,9 @@ export class EventDispatcher {
     } finally {
       this.draining = false;
       this.drainPromise = undefined;
-      if (this.running && this.queue.length > 0) this.scheduleDrain();
+      if (this.running && this.queue.length > 0) {
+        this.scheduleDrain();
+      }
     }
   }
 }

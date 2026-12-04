@@ -45,7 +45,9 @@ const cursorSchema = z.string().nullable();
 
 function parse<T>(schema: z.ZodType<T>, value: unknown, method: string): T {
   const result = schema.safeParse(value);
-  if (!result.success) throw new CodexProtocolError(`Invalid Codex payload: ${method}`);
+  if (!result.success) {
+    throw new CodexProtocolError(`Invalid Codex payload: ${method}`);
+  }
   return result.data;
 }
 

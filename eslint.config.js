@@ -20,6 +20,7 @@ export default defineConfig(
       '@typescript-eslint/consistent-type-imports': 'error',
       '@typescript-eslint/no-unused-vars': ['warn', { args: 'all', argsIgnorePattern: '^_' }],
       'no-unused-private-class-members': 'warn',
+      curly: ['error', 'all'],
     },
   },
 );

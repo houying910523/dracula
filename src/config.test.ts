@@ -5,7 +5,13 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { loadConfig } from './config';
 
-const ENV_KEYS = ['DRACULA_CONFIG', 'LARK_APP_ID', 'LARK_APP_SECRET', 'CODEX_BIN'] as const;
+const ENV_KEYS = [
+  'DRACULA_CONFIG',
+  'DRACULA_DB',
+  'LARK_APP_ID',
+  'LARK_APP_SECRET',
+  'CODEX_BIN',
+] as const;
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'dracula-config-'));
@@ -22,11 +28,16 @@ function env(t: TestContext, values: Partial<Record<(typeof ENV_KEYS)[number], s
   const previous = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   t.after(() => {
     for (const key of ENV_KEYS) {
-      if (previous[key] === undefined) delete process.env[key];
-      else process.env[key] = previous[key];
+      if (previous[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = previous[key];
+      }
     }
   });
-  for (const key of ENV_KEYS) delete process.env[key];
+  for (const key of ENV_KEYS) {
+    delete process.env[key];
+  }
   Object.assign(process.env, values);
 }
 
@@ -53,6 +64,7 @@ void test('loadConfig merges json and env and normalizes directories', async (t)
   assert.deepEqual(await loadConfig(), {
     defaultWorkspace: await realpath(files.workspace),
     projects: [{ name: 'dracula', workspace: await realpath(files.project) }],
+    databasePath: '.data/dracula.sqlite',
     larkAppId: 'app-id',
     larkAppSecret: 'app-secret',
     codexBin: 'codex',
@@ -72,12 +84,14 @@ void test('loadConfig accepts optional codex settings', async (t) => {
   );
   env(t, {
     DRACULA_CONFIG: files.configPath,
+    DRACULA_DB: `${files.dir}/dracula.sqlite`,
     LARK_APP_ID: 'app-id',
     LARK_APP_SECRET: 'app-secret',
     CODEX_BIN: '/opt/codex',
   });
 
   const config = await loadConfig();
+  assert.equal(config.databasePath, `${files.dir}/dracula.sqlite`);
   assert.equal(config.codexBin, '/opt/codex');
   assert.equal(config.codexTransport, 'websocket');
   assert.deepEqual(config.projects, []);

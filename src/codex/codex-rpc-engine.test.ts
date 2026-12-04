@@ -68,7 +68,9 @@ async function server(t: TestContext, respond: (ws: WebSocket, request: Request)
   const url = `ws://127.0.0.1:${address.port}`;
   const result = client(t, url);
   t.after(async () => {
-    for (const ws of wss.clients) ws.terminate();
+    for (const ws of wss.clients) {
+      ws.terminate();
+    }
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   });
   return { ...result, url, wss, messages, connections: () => connections };
@@ -118,7 +120,9 @@ void test('WebSocket handshake timeout rejects connect and releases the socket',
 void test('initialize error rejects connect, closes the socket, and permits a fresh handshake', async (t) => {
   let rejectInitialize = true;
   const { engine, messages, connections } = await server(t, (ws, request) => {
-    if (request.method !== 'initialize') return;
+    if (request.method !== 'initialize') {
+      return;
+    }
     ws.send(
       JSON.stringify(
         rejectInitialize
@@ -147,7 +151,9 @@ void test('initialize error rejects connect, closes the socket, and permits a fr
 
 void test('RPC errors reject the matching request without breaking a ready connection', async (t) => {
   const { engine } = await server(t, (ws, request) => {
-    if (request.id === undefined) return;
+    if (request.id === undefined) {
+      return;
+    }
     ws.send(
       JSON.stringify(
         request.method === 'initialize'
@@ -250,8 +256,11 @@ void test('RpcEngine repeats the handshake after Endpoint reconnects', async (t)
     if (request.method === 'initialize') {
       ws.send(JSON.stringify({ id: request.id, result: {} }));
     } else if (request.method === 'initialized') {
-      if (++initialized === 1) ws.close();
-      else onReconnected();
+      if (++initialized === 1) {
+        ws.close();
+      } else {
+        onReconnected();
+      }
     }
   });
   await within(engine.connect());
@@ -283,7 +292,9 @@ void test('a rejected handshake during automatic reconnect stops further retries
   const onClose = engine.onClose.bind(engine);
   t.mock.method(engine, 'onClose', (error: Error) => {
     onClose(error);
-    if (error.message.includes('initialize denied')) onRejected();
+    if (error.message.includes('initialize denied')) {
+      onRejected();
+    }
   });
   await within(engine.connect());
   await within(rejected, 4500);
@@ -296,8 +307,11 @@ void test('a rejected handshake during automatic reconnect stops further retries
 for (const frame of ['{', JSON.stringify({ method: 'serverRequest/resolved', params: {} })]) {
   void test(`protocol failure ${frame} rejects pending RPCs and stops automatic reconnect`, async (t) => {
     const { engine } = await server(t, (ws, request) => {
-      if (request.method === 'initialize') ws.send(JSON.stringify({ id: request.id, result: {} }));
-      else if (request.id !== undefined) ws.send(frame);
+      if (request.method === 'initialize') {
+        ws.send(JSON.stringify({ id: request.id, result: {} }));
+      } else if (request.id !== undefined) {
+        ws.send(frame);
+      }
     });
     await within(engine.connect());
     await assert.rejects(within(rawRequest(engine, 'thread/read')), /Invalid Codex/);

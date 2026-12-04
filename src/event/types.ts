@@ -1,5 +1,5 @@
 export enum EventType {
-  'input.received',
+  'lark.input.received',
   schedule,
   'operation.send',
   shutdown,

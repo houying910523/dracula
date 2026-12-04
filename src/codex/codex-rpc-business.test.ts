@@ -44,8 +44,11 @@ function client(
     stdin.on('data', (chunk: Buffer) => {
       const frame = JSON.parse(chunk.toString()) as Frame;
       frames.push(frame);
-      if (frame.method === 'initialize') send({ id: frame.id, result: {} });
-      else reply(frame, send);
+      if (frame.method === 'initialize') {
+        send({ id: frame.id, result: {} });
+      } else {
+        reply(frame, send);
+      }
     });
     config = { kind: 'stdio', stdin, stdout, serverEpoch };
     return { stdout, send };
@@ -110,9 +113,15 @@ void test('thread methods map references, preserve cwd and follow cursors past e
 
 void test('turn methods preserve ordered user input and operation IDs without overriding permissions', async (t) => {
   const { engine, frames } = client(t, (frame, send) => {
-    if (frame.method === 'turn/start') send({ id: frame.id, result: { turn: { id: 'turn-1' } } });
-    if (frame.method === 'turn/steer') send({ id: frame.id, result: { turnId: 'turn-1' } });
-    if (frame.method === 'turn/interrupt') send({ id: frame.id, result: {} });
+    if (frame.method === 'turn/start') {
+      send({ id: frame.id, result: { turn: { id: 'turn-1' } } });
+    }
+    if (frame.method === 'turn/steer') {
+      send({ id: frame.id, result: { turnId: 'turn-1' } });
+    }
+    if (frame.method === 'turn/interrupt') {
+      send({ id: frame.id, result: {} });
+    }
   });
   await engine.connect();
   const reference = { serverEpoch: 'epoch-1', threadId: 'thread-1', turnId: 'turn-1' };
@@ -273,12 +282,18 @@ void test('connection loss invalidates pending approvals and a new epoch cannot 
 
 void test('malformed results and repeated pagination cursors fail without fabricating references', async (t) => {
   const { engine } = client(t, (frame, send) => {
-    if (frame.method === 'thread/start') send({ id: frame.id, result: { thread: { id: 12 } } });
-    if (frame.method === 'thread/resume')
+    if (frame.method === 'thread/start') {
+      send({ id: frame.id, result: { thread: { id: 12 } } });
+    }
+    if (frame.method === 'thread/resume') {
       send({ id: frame.id, result: { thread: { id: 'different', cwd: '/workspace' } } });
-    if (frame.method === 'thread/list')
+    }
+    if (frame.method === 'thread/list') {
       send({ id: frame.id, result: { data: [], nextCursor: 'loop' } });
-    if (frame.method === 'turn/steer') send({ id: frame.id, result: { turnId: 'different' } });
+    }
+    if (frame.method === 'turn/steer') {
+      send({ id: frame.id, result: { turnId: 'different' } });
+    }
   });
   await engine.connect();
   await assert.rejects(engine.startThread('/workspace'), /Invalid Codex payload/);
@@ -289,7 +304,7 @@ void test('malformed results and repeated pagination cursors fail without fabric
 
 void test('readThread hydrates paginated turns and partial items, keeping protocol metadata', async (t) => {
   const { engine, frames } = client(t, (frame, send) => {
-    if (frame.method === 'thread/read')
+    if (frame.method === 'thread/read') {
       send({
         id: frame.id,
         result: {
@@ -303,7 +318,8 @@ void test('readThread hydrates paginated turns and partial items, keeping protoc
           readState: null,
         },
       });
-    if (frame.method === 'thread/turns/list')
+    }
+    if (frame.method === 'thread/turns/list') {
       send({
         id: frame.id,
         result:
@@ -314,7 +330,8 @@ void test('readThread hydrates paginated turns and partial items, keeping protoc
                 nextCursor: null,
               },
       });
-    if (frame.method === 'thread/items/list')
+    }
+    if (frame.method === 'thread/items/list') {
       send({
         id: frame.id,
         result:
@@ -340,6 +357,7 @@ void test('readThread hydrates paginated turns and partial items, keeping protoc
                 nextCursor: null,
               },
       });
+    }
   });
   await engine.connect();
   assert.deepEqual(await engine.readThread('t1'), {
@@ -387,7 +405,9 @@ void test('readThread returns complete legacy history without extra RPCs', async
     },
   };
   const { engine, frames } = client(t, (frame, send) => {
-    if (frame.method === 'thread/read') send({ id: frame.id, result });
+    if (frame.method === 'thread/read') {
+      send({ id: frame.id, result });
+    }
   });
   await engine.connect();
   assert.deepEqual(await engine.readThread('t1'), result);
@@ -421,8 +441,9 @@ void test('dispatch errors without an error callback propagate without closing t
   t.after(() => engine.disconnect());
   stdin.on('data', (chunk: Buffer) => {
     const frame = JSON.parse(chunk.toString()) as Frame;
-    if (frame.method === 'initialize')
+    if (frame.method === 'initialize') {
       stdout.write(JSON.stringify({ id: frame.id, result: {} }) + '\n');
+    }
   });
   await engine.connect();
   assert.throws(
