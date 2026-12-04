@@ -1,4 +1,5 @@
 import type * as Lark from '@larksuiteoapi/node-sdk';
+
 export type LarkInput = {
   tenantKey: string;
   messageId: string;
@@ -34,10 +35,7 @@ export type LarkTrigger =
       mentionedBot: boolean;
     };
 
-export type LarkInputReceivedEvent = {
-  inputSeq: number;
-  input: LarkInput;
-};
+export type LarkInputReceivedEvent = { inputSeq: number } & LarkInput;
 
 export type SentMessage = {
   messageId: string;

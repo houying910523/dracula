@@ -6,10 +6,14 @@ import { CodexAppServer } from './codex/codex-app-server';
 import { CodexRpcEngine } from './codex/codex-rpc-engine';
 import type { Config } from './config';
 import { EventDispatcher } from './event/event-dispatcher';
+import { EventType } from './event/types';
 import { LarkTransport } from './lark/lark';
 import * as larkCardRenderer from './lark/lark-card-renderer';
+import type { LarkInputReceivedEvent } from './lark/types';
+import { MessageRouter } from './message-router';
+import { SessionManager } from './session/session-manager';
 import { Store } from './store/store';
-import { EventType } from './event/types';
+import { TaskRunner } from './worker/task-runner';
 import { pino } from 'pino';
 
 export class App {
@@ -18,6 +22,7 @@ export class App {
   private readonly eventDispatcher: EventDispatcher;
   private readonly database: DatabaseSync;
   private readonly larkTransport: LarkTransport;
+  private readonly messageRouter: MessageRouter;
 
   constructor(config: Config) {
     const logger = pino({ level: 'info' });
@@ -31,9 +36,10 @@ export class App {
       () => this.codexAppServer.endpoint(),
       (event) => this.eventDispatcher.dispatch(event),
     );
+    const sessionManager = new SessionManager(store, this.codexRpcEngine);
+    const taskRunner = new TaskRunner(store, sessionManager, this.codexRpcEngine);
     this.larkTransport = new LarkTransport(config, store, this.eventDispatcher, larkCardRenderer);
-
-    this.eventDispatcher.handle(EventType['lark.input.received'], (event) => logger.info(event));
+    this.messageRouter = new MessageRouter(store, this.eventDispatcher, sessionManager);
   }
 
   async start(): Promise<void> {

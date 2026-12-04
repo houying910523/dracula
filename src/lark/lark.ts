@@ -109,7 +109,7 @@ export class LarkTransport {
       eventType: EventType['lark.input.received'],
       payload: {
         inputSeq: result.inputSeq,
-        input,
+        ...input,
       } as LarkInputReceivedEvent,
     };
     this.dispatcher.dispatch(event);

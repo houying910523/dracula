@@ -16,6 +16,6 @@ export type XEvent = {
   payload: any;
 };
 
-export type EventHandler = (event: XEvent & { seq: number }) => void | Promise<void>;
+export type EventHandler = (event: XEvent) => void | Promise<void>;
 
 export type QueuedEvent = XEvent & { seq: number };

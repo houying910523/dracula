@@ -63,6 +63,12 @@ void test('appendInput writes one control event and one inbox row, then dedupes 
   assert.equal(inbox?.chat_type, 'p2p');
   assert.equal(inbox?.text, 'hello');
   assert.equal(inbox?.state, 'pending');
+
+  assert.deepEqual(store.getInboxMessage(first.inputSeq), {
+    seq: first.inputSeq,
+    arrivalEventSeq: first.eventSeq ?? null,
+    message: input(),
+  });
 });
 
 void test('appendInput emits an event for unmentioned group input so router can decide binding', (t) => {

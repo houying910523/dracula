@@ -66,13 +66,17 @@ export class Store {
       const eventSeq = this.controlEvents.append(
         {
           eventType: EventType['lark.input.received'],
-          payload: { inputSeq, input } satisfies LarkInputReceivedEvent,
+          payload: { inputSeq, ...input } satisfies LarkInputReceivedEvent,
         },
         `lark.input.received:${input.messageId}`,
       );
       this.inbox.setArrivalEventSeq(input.messageId, eventSeq);
       return { inputSeq, eventSeq, accepted: true };
     });
+  }
+
+  getInboxMessage(seq: number): InboxMessage | undefined {
+    return this.inbox.getMessage(seq);
   }
 
   appendEvent(event: XEvent): number {

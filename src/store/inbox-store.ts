@@ -4,6 +4,20 @@ import type { LarkInput } from '../lark/types';
 export class InboxStore {
   constructor(private readonly database: DatabaseSync) {}
 
+  getMessage(
+    seq: number,
+  ): { seq: number; arrivalEventSeq: number | null; message: LarkInput } | undefined {
+    const row = this.database.prepare('SELECT * FROM inbox WHERE seq = ?').get(seq);
+    if (!row) {
+      return undefined;
+    }
+    return {
+      seq: Number(row.seq),
+      arrivalEventSeq: row.arrival_event_seq === null ? null : Number(row.arrival_event_seq),
+      message: JSON.parse(String(row.envelope_json)) as LarkInput,
+    };
+  }
+
   findMessage(messageId: string): { inputSeq: number; eventSeq?: number } | undefined {
     const row = this.database
       .prepare('SELECT seq, arrival_event_seq FROM inbox WHERE message_id = ?')
