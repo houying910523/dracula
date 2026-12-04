@@ -1,10 +1,13 @@
-import type { EventHandler, EventType, QueuedEvent, XEvent } from './types';
+import { EventType, type EventHandler, type QueuedEvent, type XEvent } from './types';
+import { pino } from 'pino';
 
-export type ControlEvent = XEvent;
-export type InputEvent = XEvent;
 export type ControlResult = void;
 
 export class EventDispatcher {
+  private readonly logger: pino.Logger = pino({
+    level: 'info',
+    name: 'event-dispatcher',
+  });
   private seq = 0;
   private running = false;
   private disposed = false;
@@ -18,6 +21,7 @@ export class EventDispatcher {
     if (this.disposed) {
       throw new Error('EventDispatcher is disposed');
     }
+    this.logger.debug(event, 'dispatch event');
 
     const seq = ++this.seq;
     this.queue.push({ ...event, seq });
@@ -87,8 +91,11 @@ export class EventDispatcher {
 
         const handler = this.handlers.get(event.eventType);
         if (!handler) {
-          this.running = false;
-          return;
+          this.logger.warn(
+            { eventType: EventType[event.eventType], seq: event.seq },
+            'event handler not registered',
+          );
+          continue;
         }
 
         try {

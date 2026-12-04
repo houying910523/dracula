@@ -4,7 +4,8 @@ import type { EventDispatcher } from '../event/event-dispatcher';
 import { EventType, type XEvent } from '../event/types';
 import { pino } from 'pino';
 import type { SessionManager } from './session-manager';
-import type { Config } from '../config';
+import type { Config, Project } from '../config';
+import type { Session, SessionKey } from './types';
 
 export type PreparedInput = {
   message: LarkInput;
@@ -21,12 +22,20 @@ export type RoutedResult = {
   targetSessionId: number | null;
 } & (
   | { kind: 'current'; text: string }
-  | { kind: 'new'; text?: string; projectName?: string }
-  | { kind: 'list_sessions' }
+  | { kind: 'new'; text?: string; projectName: string }
+  | { kind: 'list_sessions'; sessions: SessionSummary[] }
   | { kind: 'select_session'; sessionId: number }
   | { kind: 'ignored'; reason: string }
   | { kind: 'rejected'; reason: string }
 );
+
+export type SessionSummary = {
+  id: number;
+  projectName: string;
+  cwd: string;
+  state: Session['state'];
+  current: boolean;
+};
 
 export type RoutedEvent = RoutedResult & {
   seq: number;
@@ -99,28 +108,54 @@ export class MessageRouter {
   }
 
   private routeP2p(message: LarkInput, replyTarget: ReplyTarget): RoutedResult {
+    const sessionKey = p2pSessionKey(message);
     const parsed = parseCommand(message.text);
     if (!parsed) {
-      // const session = this.sessionManager.listSessions().find(session => session.kind === 'chat')
+      const session =
+        this.sessionManager.getCurrentSession(sessionKey) ??
+        this.createSession({
+          key: { ...sessionKey, messageId: message.messageId },
+          kind: 'chat',
+          replyTarget,
+          project: this.defaultProject(),
+        });
       return {
         kind: 'current',
         text: message.text,
-        targetSessionId: null,
+        targetSessionId: session.id,
       };
     }
 
     this.logger.info(parsed, 'parsed command');
     if (parsed.name === 'new') {
+      const project = this.resolveProject(parsed.rest);
+      if (!project) {
+        return {
+          kind: 'rejected',
+          reason: `Unknown project: ${parsed.rest}`,
+          targetSessionId: null,
+        };
+      }
+      const session = this.createSession({
+        key: { ...sessionKey, messageId: message.messageId },
+        kind: 'chat',
+        replyTarget,
+        project,
+      });
       return {
         kind: 'new',
-        targetSessionId: null,
-        ...(parsed.rest ? { projectName: parsed.rest } : {}),
+        projectName: session.projectName,
+        targetSessionId: session.id,
       };
     }
     if (parsed.name === 'sessions') {
+      const current = this.sessionManager.getCurrentSession(sessionKey);
       return {
         kind: 'list_sessions',
         targetSessionId: null,
+        sessions: this.sessionManager
+          .listSessions(sessionKey)
+          .map((session) => summarizeSession(session, session.id === current?.id)),
       };
     }
     if (parsed.name === 'use') {
@@ -132,6 +167,19 @@ export class MessageRouter {
           targetSessionId: null,
         };
       }
+      const session = this.sessionManager.getSession(sessionId);
+      if (
+        !session ||
+        session.key.openId !== sessionKey.openId ||
+        session.key.chatId !== sessionKey.chatId
+      ) {
+        return {
+          kind: 'rejected',
+          reason: `Session not found: ${sessionId}`,
+          targetSessionId: null,
+        };
+      }
+      this.sessionManager.selectSession(sessionId);
       return {
         kind: 'select_session',
         sessionId,
@@ -146,6 +194,7 @@ export class MessageRouter {
   }
 
   private routeGroup(message: LarkInput, replyTarget: ReplyTarget): RoutedResult {
+    const sessionKey = groupSessionKey(message);
     if (!message.mentionedBot) {
       return {
         kind: 'ignored',
@@ -155,15 +204,23 @@ export class MessageRouter {
     }
 
     if (!message.parentMessageId) {
+      const session = this.createSession({
+        key: sessionKey,
+        kind: 'group',
+        replyTarget,
+        project: this.defaultProject(),
+      });
       return {
         kind: 'new',
         text: message.text,
-        targetSessionId: null,
+        projectName: session.projectName,
+        targetSessionId: session.id,
       };
     }
 
     const binding = this.botMessages.findBotMessageBinding(message.parentMessageId);
-    if (!binding) {
+    const session = binding ? this.sessionManager.getSession(binding.sessionId) : undefined;
+    if (!binding || !session) {
       return {
         kind: 'rejected',
         reason: 'replied bot message is not bound to a known session',
@@ -174,9 +231,60 @@ export class MessageRouter {
     return {
       kind: 'current',
       text: message.text,
-      targetSessionId: binding.sessionId,
+      targetSessionId: session.id,
     };
   }
+
+  private createSession(params: {
+    key: SessionKey;
+    kind: Session['kind'];
+    replyTarget: ReplyTarget;
+    project: Project;
+  }): Session {
+    return this.sessionManager.createSession({
+      key: params.key,
+      kind: params.kind,
+      replyTarget: params.replyTarget,
+      codexThreadId: null,
+      projectName: params.project.name,
+      cwd: params.project.workspace,
+      state: 'ready',
+      createdAt: Date.now(),
+    });
+  }
+
+  private defaultProject(): Project {
+    return { name: 'default', workspace: this.config.defaultWorkspace };
+  }
+
+  private resolveProject(projectName: string): Project | undefined {
+    if (!projectName) {
+      return this.defaultProject();
+    }
+    return this.config.projects.find((project) => project.name === projectName);
+  }
+}
+
+function p2pSessionKey(message: LarkInput): Pick<SessionKey, 'openId' | 'chatId'> {
+  return { openId: message.senderOpenId, chatId: message.chatId };
+}
+
+function groupSessionKey(message: LarkInput): SessionKey {
+  return {
+    openId: '',
+    chatId: message.chatId,
+    messageId: message.rootMessageId ?? message.messageId,
+  };
+}
+
+function summarizeSession(session: Session, current: boolean): SessionSummary {
+  return {
+    id: session.id,
+    projectName: session.projectName,
+    cwd: session.cwd,
+    state: session.state,
+    current,
+  };
 }
 
 function replyTargetFor(message: LarkInput): ReplyTarget {

@@ -17,7 +17,7 @@ import type {
 import { pino } from 'pino';
 
 export class LarkTransport {
-  private readonly logger: pino.Logger;
+  private readonly logger: pino.Logger = pino({ name: 'lark-transport', level: 'debug' });
   private readonly client: LarkClient;
   private readonly wsClient: LarkWsClient;
   private botOpenId?: string;
@@ -29,7 +29,6 @@ export class LarkTransport {
     private readonly renderer: typeof LarkCardRenderer,
     sdk?: { client?: LarkClient; wsClient?: LarkWsClient },
   ) {
-    this.logger = pino({ level: 'info' });
     const sdkConfig = {
       appId: config.larkAppId,
       appSecret: config.larkAppSecret,
@@ -96,14 +95,13 @@ export class LarkTransport {
     if (!this.botOpenId) {
       throw new Error('Lark bot identity is not initialized');
     }
-    this.logger.info(data);
     const input = normalizeLarkMessage(this.botOpenId, data);
     if (!input) {
       return;
     }
-
     const result = this.store.appendInput(input);
     if (!result.accepted || !result.eventSeq) {
+      this.logger.warn(result, 'appendInput not accepted');
       return;
     }
     const event = {
