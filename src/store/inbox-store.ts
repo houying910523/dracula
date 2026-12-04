@@ -29,12 +29,11 @@ export class InboxStore {
           chat_type,
           root_message_id,
           parent_message_id,
-          thread_id,
           envelope_json,
           text,
           state,
           received_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
       )
       .run(
         input.messageId,
@@ -45,7 +44,6 @@ export class InboxStore {
         input.chatType,
         input.rootMessageId ?? null,
         input.parentMessageId ?? null,
-        input.threadId ?? null,
         JSON.stringify(input),
         input.text,
         input.receivedAt,

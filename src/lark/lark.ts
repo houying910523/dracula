@@ -14,8 +14,10 @@ import type {
   LarkWsClient,
   SentMessage,
 } from './types';
+import { pino } from 'pino';
 
 export class LarkTransport {
+  private readonly logger: pino.Logger;
   private readonly client: LarkClient;
   private readonly wsClient: LarkWsClient;
   private botOpenId?: string;
@@ -27,6 +29,7 @@ export class LarkTransport {
     private readonly renderer: typeof LarkCardRenderer,
     sdk?: { client?: LarkClient; wsClient?: LarkWsClient },
   ) {
+    this.logger = pino({ level: 'info' });
     const sdkConfig = {
       appId: config.larkAppId,
       appSecret: config.larkAppSecret,
@@ -38,6 +41,7 @@ export class LarkTransport {
         ...sdkConfig,
         disableTokenCache: false,
       }) as LarkClient);
+
     this.wsClient =
       sdk?.wsClient ??
       (new Lark.WSClient({
@@ -51,7 +55,9 @@ export class LarkTransport {
   async start(): Promise<void> {
     this.botOpenId = await this.fetchBotOpenId();
     const eventDispatcher = new Lark.EventDispatcher({}).register({
-      'im.message.receive_v1': (data) => this.acceptMessage(data),
+      'im.message.receive_v1': async (data) => {
+        await this.acceptMessage(data);
+      },
     });
     await this.wsClient.start({ eventDispatcher });
   }
@@ -90,7 +96,6 @@ export class LarkTransport {
     if (!this.botOpenId) {
       throw new Error('Lark bot identity is not initialized');
     }
-
     const input = normalizeLarkMessage(this.botOpenId, data);
     if (!input) {
       return;

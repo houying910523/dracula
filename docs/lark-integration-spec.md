@@ -278,7 +278,6 @@ chat_type
 text
 root_message_id
 parent_message_id
-thread_id
 raw/envelope json
 state
 received_at

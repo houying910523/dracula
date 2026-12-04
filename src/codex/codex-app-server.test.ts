@@ -344,5 +344,5 @@ void test('App releases RPC and process resources when the handshake fails', asy
   });
   const app = new App(config);
   await assert.rejects(app.start(), /handshake failed/);
-  assert.deepEqual(calls, ['start', 'disconnect', 'stop']);
+  assert.deepEqual(calls, ['start', 'larkStop', 'disconnect', 'stop']);
 });

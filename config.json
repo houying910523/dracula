@@ -1,5 +1,6 @@
 {
   "defaultWorkspace": "/Users/bytedance",
+  "databasePath": "/Users/bytedance/.dracula/dracula.db",
   "projects": [
     {
       "name": "dracula",

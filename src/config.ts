@@ -39,7 +39,7 @@ export async function loadConfig(): Promise<Config> {
   return {
     defaultWorkspace: await realDirectory(json.defaultWorkspace, 'defaultWorkspace'),
     projects: await realProjects(json.projects),
-    databasePath: process.env.DRACULA_DB || '.data/dracula.sqlite',
+    databasePath: process.env.DRACULA_DB || process.env.HOME + '/.dracula/dracula.db',
     larkAppId,
     larkAppSecret,
     larkHost: json.larkHost ?? 'https://fsopen.bytedance.net',

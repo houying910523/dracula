@@ -46,9 +46,8 @@ CREATE TABLE IF NOT EXISTS inbox (
   chat_type TEXT NOT NULL CHECK (chat_type IN ('p2p', 'group')),
   -- Root message id for topic sessions, otherwise NULL.
   root_message_id TEXT,
-  -- Parent and thread metadata are kept for later topic root resolution.
+  -- Parent metadata is kept for later topic root resolution.
   parent_message_id TEXT,
-  thread_id TEXT,
   -- Original normalized input envelope as JSON for recovery and debugging.
   envelope_json TEXT NOT NULL CHECK (json_valid(envelope_json)),
   -- Plain text submitted by the user.
