@@ -1,6 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { ControlEvent, InputEvent } from '../event/event-dispatcher';
-import type { IncomingMessage } from '../lark/lark';
+import { EventType, type XEvent } from '../event/types';
+import type { LarkInput, LarkInputReceivedEvent } from '../lark/types';
+import { ControlEventsStore } from './control-events-store';
+import { InboxStore } from './inbox-store';
+import { storeSchemaSql } from './schema';
 
 // 事务句柄只传递给 Store 的 SQL 操作；业务方法不另开嵌套事务。
 export type Transaction = DatabaseSync;
@@ -17,25 +20,62 @@ export type Endpoint = {
 
 export type InboxMessage = {
   seq: number;
-  arrivalEventSeq: number;
-  message: IncomingMessage;
+  arrivalEventSeq: number | null;
+  message: LarkInput;
+};
+
+export type AppendInputResult = {
+  inputSeq: number;
+  eventSeq?: number;
+  accepted: boolean;
 };
 
 export class Store {
+  private readonly controlEvents: ControlEventsStore;
+  private readonly inbox: InboxStore;
+
   constructor(
     private readonly database: DatabaseSync,
     private readonly processEpoch: string,
-  ) {}
+  ) {
+    this.database.exec(storeSchemaSql);
+    this.controlEvents = new ControlEventsStore(database, processEpoch);
+    this.inbox = new InboxStore(database);
+  }
 
   transaction<T>(fn: (tx: Transaction) => T): T {
-    throw new Error('Store.transaction is not implemented');
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn(this.database);
+      this.database.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
   }
 
-  appendInput(event: InputEvent): number {
-    throw new Error('Store.appendInput is not implemented');
+  appendInput(input: LarkInput): AppendInputResult {
+    return this.transaction(() => {
+      const existing = this.inbox.findMessage(input.messageId);
+      if (existing !== undefined) {
+        return { inputSeq: existing.inputSeq, eventSeq: existing.eventSeq, accepted: false };
+      }
+
+      const inputSeq = this.inbox.append(input, null);
+      const eventSeq = this.controlEvents.append(
+        {
+          eventType: EventType['lark.input.received'],
+          payload: { inputSeq, input } satisfies LarkInputReceivedEvent,
+        },
+        `lark.input.received:${input.messageId}`,
+      );
+      this.inbox.setArrivalEventSeq(input.messageId, eventSeq);
+      return { inputSeq, eventSeq, accepted: true };
+    });
   }
 
-  appendEvent(event: Exclude<ControlEvent, InputEvent>): number {
-    throw new Error('Store.appendEvent is not implemented');
+  appendEvent(event: XEvent): number {
+    return this.controlEvents.append(event);
   }
 }
