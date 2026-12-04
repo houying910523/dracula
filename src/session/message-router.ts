@@ -1,11 +1,12 @@
-import type { LarkInput, LarkInputReceivedEvent } from './lark/types';
-import type { InboxMessage, Store, Transaction } from './store/store';
-import type { EventDispatcher } from './event/event-dispatcher';
-import { EventType, type XEvent } from './event/types';
+import type { InboxEvent, LarkInput } from '../lark/types';
+import type { Store, Transaction } from '../store/store';
+import type { EventDispatcher } from '../event/event-dispatcher';
+import { EventType, type XEvent } from '../event/types';
 import { pino } from 'pino';
-import type { SessionManager } from './session/session-manager';
+import type { SessionManager } from './session-manager';
+import type { Config } from '../config';
 
-export type PreparedInput = Omit<InboxMessage, 'message'> & {
+export type PreparedInput = {
   message: LarkInput;
   replyTarget: ReplyTarget;
 };
@@ -16,18 +17,21 @@ export type ReplyTarget =
   | { kind: 'group'; chatId: string }
   | { kind: 'group_reply'; chatId: string; parentMessageId: string };
 
-export type RouteIntent =
-  | { kind: 'p2p_current'; text: string }
-  | { kind: 'p2p_new'; projectName?: string }
-  | { kind: 'p2p_sessions' }
-  | { kind: 'p2p_use'; sessionId: number }
-  | { kind: 'group_new'; text: string }
-  | { kind: 'group_continue'; text: string; botMessageId: string; sessionId: number };
+export type RoutedResult = {
+  targetSessionId: number | null;
+} & (
+  | { kind: 'current'; text: string }
+  | { kind: 'new'; text?: string; projectName?: string }
+  | { kind: 'list_sessions' }
+  | { kind: 'select_session'; sessionId: number }
+  | { kind: 'ignored'; reason: string }
+  | { kind: 'rejected'; reason: string }
+);
 
-export type RouteDecision =
-  | { status: 'accepted'; intent: RouteIntent; replyTarget: ReplyTarget }
-  | { status: 'ignored'; reason: string; replyTarget: ReplyTarget }
-  | { status: 'rejected'; reason: string; replyTarget: ReplyTarget };
+export type RoutedEvent = RoutedResult & {
+  seq: number;
+  replyTarget: ReplyTarget;
+};
 
 export type BotMessageBinding = {
   sessionId: number;
@@ -40,6 +44,7 @@ export type BotMessageBindingResolver = {
 export class MessageRouter {
   private readonly logger: pino.Logger;
   constructor(
+    private readonly config: Config,
     private readonly store: Store,
     private readonly dispatcher: EventDispatcher,
     private readonly sessionManager: SessionManager,
@@ -48,105 +53,128 @@ export class MessageRouter {
     },
   ) {
     this.logger = pino({ level: 'info' });
-    this.dispatcher.handle(EventType['lark.input.received'], this.onEvent);
+    this.dispatcher.handle(EventType['input.received'], this.onEvent.bind(this));
   }
 
   async onEvent(event: XEvent): Promise<void> {
-    const payload = event.payload as LarkInputReceivedEvent;
-    const inboxMessage = this.store.getInboxMessage(payload.inputSeq);
+    const payload = event.payload as InboxEvent;
+    const inboxMessage = this.store.getInboxEvent(payload.seq);
     if (!inboxMessage) {
-      throw new Error(`Inbox message not found: ${payload.inputSeq}`);
+      throw new Error(`Inbox message not found: ${payload.seq}`);
     }
     const prepared = await this.prepareInput(inboxMessage);
-    const decision = this.store.transaction((tx) => this.routeInput(tx, prepared));
-    this.logger.info({ inputSeq: payload.inputSeq, decision }, 'lark input routed');
+    const routed = this.store.transaction((tx) => this.routeInput(tx, prepared));
+    if (routed.kind === 'rejected' || routed.kind === 'ignored') {
+      this.logger.warn(routed, 'input ' + routed.kind);
+    }
+    this.dispatcher.dispatch({
+      eventType: EventType['input.routed'],
+      payload: {
+        seq: payload.seq,
+        replyTarget: prepared.replyTarget,
+        ...routed,
+      } as RoutedEvent,
+    });
+    this.logger.info({ inputSeq: payload.seq, routed }, 'input routed');
   }
 
   // 队首的有界元数据准备在事务外执行，不允许后续事件越过。
-  private async prepareInput(input: InboxMessage): Promise<PreparedInput> {
-    return { ...input, replyTarget: replyTargetFor(input.message) };
+  private async prepareInput(input: InboxEvent): Promise<PreparedInput> {
+    return {
+      message: input,
+      replyTarget: replyTargetFor(input),
+    };
   }
 
-  private routeInput(_tx: Transaction, input: PreparedInput): RouteDecision {
+  private routeInput(_tx: Transaction, input: PreparedInput): RoutedResult {
     const message = input.message;
     if (message.chatType === 'p2p') {
       return this.routeP2p(message, input.replyTarget);
     } else if (message.chatType === 'group') {
       return this.routeGroup(message, input.replyTarget);
     } else {
+      console.error(message);
       throw new Error('unsupported chatType ' + message.chatType);
     }
   }
 
-  private routeP2p(message: LarkInput, replyTarget: ReplyTarget): RouteDecision {
+  private routeP2p(message: LarkInput, replyTarget: ReplyTarget): RoutedResult {
     const parsed = parseCommand(message.text);
     if (!parsed) {
+      // const session = this.sessionManager.listSessions().find(session => session.kind === 'chat')
       return {
-        status: 'accepted',
-        intent: { kind: 'p2p_current', text: message.text },
-        replyTarget,
+        kind: 'current',
+        text: message.text,
+        targetSessionId: null,
       };
     }
 
+    this.logger.info(parsed, 'parsed command');
     if (parsed.name === 'new') {
       return {
-        status: 'accepted',
-        intent: parsed.rest ? { kind: 'p2p_new', projectName: parsed.rest } : { kind: 'p2p_new' },
-        replyTarget,
+        kind: 'new',
+        targetSessionId: null,
+        ...(parsed.rest ? { projectName: parsed.rest } : {}),
       };
     }
     if (parsed.name === 'sessions') {
       return {
-        status: 'accepted',
-        intent: { kind: 'p2p_sessions' },
-        replyTarget,
+        kind: 'list_sessions',
+        targetSessionId: null,
       };
     }
     if (parsed.name === 'use') {
       const sessionId = parseSessionId(parsed.rest);
       if (sessionId === undefined) {
-        return { status: 'rejected', reason: '/use requires a numeric session id', replyTarget };
+        return {
+          kind: 'rejected',
+          reason: '/use requires a numeric session id',
+          targetSessionId: null,
+        };
       }
       return {
-        status: 'accepted',
-        intent: { kind: 'p2p_use', sessionId },
-        replyTarget,
+        kind: 'select_session',
+        sessionId,
+        targetSessionId: sessionId,
       };
     }
-    return { status: 'rejected', reason: `Unknown command: /${parsed.name}`, replyTarget };
+    return {
+      kind: 'rejected',
+      reason: `Unknown command: /${parsed.name}`,
+      targetSessionId: null,
+    };
   }
 
-  private routeGroup(message: LarkInput, replyTarget: ReplyTarget): RouteDecision {
+  private routeGroup(message: LarkInput, replyTarget: ReplyTarget): RoutedResult {
     if (!message.mentionedBot) {
-      return { status: 'ignored', reason: 'group message did not mention bot', replyTarget };
+      return {
+        kind: 'ignored',
+        reason: 'group message did not mention bot',
+        targetSessionId: null,
+      };
     }
 
     if (!message.parentMessageId) {
       return {
-        status: 'accepted',
-        intent: { kind: 'group_new', text: message.text },
-        replyTarget,
+        kind: 'new',
+        text: message.text,
+        targetSessionId: null,
       };
     }
 
     const binding = this.botMessages.findBotMessageBinding(message.parentMessageId);
     if (!binding) {
       return {
-        status: 'rejected',
+        kind: 'rejected',
         reason: 'replied bot message is not bound to a known session',
-        replyTarget,
+        targetSessionId: null,
       };
     }
 
     return {
-      status: 'accepted',
-      intent: {
-        kind: 'group_continue',
-        text: message.text,
-        botMessageId: message.parentMessageId,
-        sessionId: binding.sessionId,
-      },
-      replyTarget,
+      kind: 'current',
+      text: message.text,
+      targetSessionId: binding.sessionId,
     };
   }
 }

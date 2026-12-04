@@ -9,8 +9,7 @@ import { EventDispatcher } from './event/event-dispatcher';
 import { EventType } from './event/types';
 import { LarkTransport } from './lark/lark';
 import * as larkCardRenderer from './lark/lark-card-renderer';
-import type { LarkInputReceivedEvent } from './lark/types';
-import { MessageRouter } from './message-router';
+import { MessageRouter } from './session/message-router';
 import { SessionManager } from './session/session-manager';
 import { Store } from './store/store';
 import { TaskRunner } from './worker/task-runner';
@@ -36,10 +35,10 @@ export class App {
       () => this.codexAppServer.endpoint(),
       (event) => this.eventDispatcher.dispatch(event),
     );
-    const sessionManager = new SessionManager(store, this.codexRpcEngine);
+    const sessionManager = new SessionManager(store);
     const taskRunner = new TaskRunner(store, sessionManager, this.codexRpcEngine);
     this.larkTransport = new LarkTransport(config, store, this.eventDispatcher, larkCardRenderer);
-    this.messageRouter = new MessageRouter(store, this.eventDispatcher, sessionManager);
+    this.messageRouter = new MessageRouter(config, store, this.eventDispatcher, sessionManager);
   }
 
   async start(): Promise<void> {

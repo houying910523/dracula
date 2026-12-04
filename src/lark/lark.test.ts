@@ -200,7 +200,7 @@ void test('acceptMessage fetches bot identity on start and dispatches each new t
   await transport.acceptMessage(event());
 
   assert.equal(dispatched.length, 1);
-  assert.equal(dispatched[0]?.eventType, EventType['lark.input.received']);
+  assert.equal(dispatched[0]?.eventType, EventType['input.received']);
   assert.equal(database.prepare('SELECT COUNT(*) AS count FROM inbox').get()?.count, 1);
   assert.equal(database.prepare('SELECT COUNT(*) AS count FROM control_events').get()?.count, 1);
 });
@@ -238,11 +238,8 @@ void test('group text without bot mention is dispatched for router binding decis
   );
 
   assert.equal(dispatched.length, 1);
-  assert.equal(dispatched[0]?.eventType, EventType['lark.input.received']);
-  assert.equal(
-    (dispatched[0]?.payload as { input?: { mentionedBot?: boolean } }).input?.mentionedBot,
-    false,
-  );
+  assert.equal(dispatched[0]?.eventType, EventType['input.received']);
+  assert.equal((dispatched[0]?.payload as { mentionedBot?: boolean }).mentionedBot, false);
 });
 
 void test('send and patch call the Lark message APIs with card content', async (t) => {

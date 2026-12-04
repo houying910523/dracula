@@ -6,9 +6,9 @@ import type { Store } from '../store/store';
 import type * as LarkCardRenderer from './lark-card-renderer';
 import type { CardJson } from './lark-card-renderer';
 import type {
+  InboxEvent,
   LarkClient,
   LarkInput,
-  LarkInputReceivedEvent,
   LarkMessageEvent,
   LarkTrigger,
   LarkWsClient,
@@ -96,6 +96,7 @@ export class LarkTransport {
     if (!this.botOpenId) {
       throw new Error('Lark bot identity is not initialized');
     }
+    this.logger.info(data);
     const input = normalizeLarkMessage(this.botOpenId, data);
     if (!input) {
       return;
@@ -106,11 +107,11 @@ export class LarkTransport {
       return;
     }
     const event = {
-      eventType: EventType['lark.input.received'],
+      eventType: EventType['input.received'],
       payload: {
-        inputSeq: result.inputSeq,
+        seq: result.inputSeq,
         ...input,
-      } as LarkInputReceivedEvent,
+      } as InboxEvent,
     };
     this.dispatcher.dispatch(event);
   }

@@ -35,7 +35,7 @@ export type LarkTrigger =
       mentionedBot: boolean;
     };
 
-export type LarkInputReceivedEvent = { inputSeq: number } & LarkInput;
+export type InboxEvent = { seq: number } & LarkInput;
 
 export type SentMessage = {
   messageId: string;

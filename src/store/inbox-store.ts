@@ -1,20 +1,18 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { LarkInput } from '../lark/types';
+import type { InboxEvent, LarkInput } from '../lark/types';
 
 export class InboxStore {
   constructor(private readonly database: DatabaseSync) {}
 
-  getMessage(
-    seq: number,
-  ): { seq: number; arrivalEventSeq: number | null; message: LarkInput } | undefined {
+  getInboxEvent(seq: number): InboxEvent | undefined {
     const row = this.database.prepare('SELECT * FROM inbox WHERE seq = ?').get(seq);
     if (!row) {
       return undefined;
     }
+    const larkInput = JSON.parse(String(row.envelope_json)) as LarkInput;
     return {
       seq: Number(row.seq),
-      arrivalEventSeq: row.arrival_event_seq === null ? null : Number(row.arrival_event_seq),
-      message: JSON.parse(String(row.envelope_json)) as LarkInput,
+      ...larkInput,
     };
   }
 

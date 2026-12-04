@@ -1,24 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Config } from './config';
-import type { LarkInput } from './lark/types';
-import {
-  type BotMessageBindingResolver,
-  MessageRouter,
-  type PreparedInput,
-} from './message-router';
-import type { SessionManager } from './session/session-manager';
-import type { Store, Transaction } from './store/store';
-import type { EventDispatcher } from './event/event-dispatcher';
-
-const config: Config = {
-  defaultWorkspace: '/tmp',
-  projects: [],
-  databasePath: ':memory:',
-  larkAppId: 'app-id',
-  larkAppSecret: 'app-secret',
-  codexBin: 'codex',
-};
+import type { EventDispatcher } from '../event/event-dispatcher';
+import { EventType, type XEvent } from '../event/types';
+import type { LarkInput, InboxEvent } from '../lark/types';
+import { type BotMessageBindingResolver, MessageRouter } from './message-router';
+import type { SessionManager } from './session-manager';
+import type { Store } from '../store/store';
+import type { Config } from '../config';
 
 function input(overrides: Partial<LarkInput> = {}): LarkInput {
   return {
@@ -37,56 +25,72 @@ function input(overrides: Partial<LarkInput> = {}): LarkInput {
 }
 
 async function route(message: LarkInput, resolver?: BotMessageBindingResolver) {
-  const router = new MessageRouter(
-    {} as Store,
-    {} as EventDispatcher,
-    {} as SessionManager,
-    resolver,
-  );
-  const prepared = await router['prepareInput']({
-    seq: 1,
-    arrivalEventSeq: 2,
-    message,
-  });
-  return router['routeInput']({} as Transaction, prepared as PreparedInput);
+  const dispatched: XEvent[] = [];
+  const store = {
+    getInboxEvent: () => ({ seq: 1, ...message }),
+    transaction: <T>(fn: (tx: never) => T) => fn({} as never),
+  } as unknown as Store;
+  const dispatcher = {
+    handle: () => () => {},
+    dispatch: (event: XEvent) => (dispatched.push(event), dispatched.length),
+  } as unknown as EventDispatcher;
+  const router = new MessageRouter({} as Config, store, dispatcher, {} as SessionManager, resolver);
+
+  await router.onEvent({ eventType: EventType['input.received'], payload: { seq: 1 } });
+
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0]?.eventType, EventType['input.routed']);
+  return dispatched[0]?.payload as InboxEvent;
 }
 
 void test('routes p2p text and supported p2p commands', async () => {
   assert.deepEqual(await route(input()), {
-    status: 'accepted',
-    intent: { kind: 'p2p_current', text: 'hello' },
+    seq: 1,
+    targetSessionId: null,
+    kind: 'current',
+    text: 'hello',
     replyTarget: { kind: 'p2p', chatId: 'chat-1' },
   });
   assert.deepEqual(await route(input({ text: '/new demo' })), {
-    status: 'accepted',
-    intent: { kind: 'p2p_new', projectName: 'demo' },
+    seq: 1,
+    targetSessionId: null,
+    kind: 'new',
+    projectName: 'demo',
     replyTarget: { kind: 'p2p', chatId: 'chat-1' },
   });
   assert.deepEqual(await route(input({ text: '/new' })), {
-    status: 'accepted',
-    intent: { kind: 'p2p_new' },
+    seq: 1,
+    targetSessionId: null,
+    kind: 'new',
     replyTarget: { kind: 'p2p', chatId: 'chat-1' },
   });
   assert.deepEqual(await route(input({ text: '/sessions' })), {
-    status: 'accepted',
-    intent: { kind: 'p2p_sessions' },
+    seq: 1,
+    targetSessionId: null,
+    kind: 'list_sessions',
     replyTarget: { kind: 'p2p', chatId: 'chat-1' },
   });
   assert.deepEqual(await route(input({ text: '/use 42' })), {
-    status: 'accepted',
-    intent: { kind: 'p2p_use', sessionId: 42 },
+    seq: 1,
+    targetSessionId: 42,
+    kind: 'select_session',
+    sessionId: 42,
     replyTarget: { kind: 'p2p', chatId: 'chat-1' },
   });
 });
 
 void test('rejects invalid p2p commands before task routing', async () => {
   assert.deepEqual(await route(input({ text: '/use nope' })), {
-    status: 'rejected',
+    seq: 1,
+    targetSessionId: null,
+    kind: 'rejected',
     reason: '/use requires a numeric session id',
     replyTarget: { kind: 'p2p', chatId: 'chat-1' },
   });
   assert.deepEqual(await route(input({ text: '/wat' })), {
-    status: 'rejected',
+    seq: 1,
+    targetSessionId: null,
+    kind: 'rejected',
     reason: 'Unknown command: /wat',
     replyTarget: { kind: 'p2p', chatId: 'chat-1' },
   });
@@ -94,13 +98,17 @@ void test('rejects invalid p2p commands before task routing', async () => {
 
 void test('routes normal group input by mention and bot reply binding', async () => {
   assert.deepEqual(await route(input({ chatType: 'group', mentionedBot: false })), {
-    status: 'ignored',
+    seq: 1,
+    targetSessionId: null,
+    kind: 'ignored',
     reason: 'group message did not mention bot',
     replyTarget: { kind: 'group', chatId: 'chat-1' },
   });
   assert.deepEqual(await route(input({ chatType: 'group', mentionedBot: true })), {
-    status: 'accepted',
-    intent: { kind: 'group_new', text: 'hello' },
+    seq: 1,
+    targetSessionId: null,
+    kind: 'new',
+    text: 'hello',
     replyTarget: { kind: 'group', chatId: 'chat-1' },
   });
   assert.deepEqual(
@@ -108,13 +116,10 @@ void test('routes normal group input by mention and bot reply binding', async ()
       findBotMessageBinding: () => ({ sessionId: 7 }),
     }),
     {
-      status: 'accepted',
-      intent: {
-        kind: 'group_continue',
-        text: 'hello',
-        botMessageId: 'bot-msg-1',
-        sessionId: 7,
-      },
+      seq: 1,
+      targetSessionId: 7,
+      kind: 'current',
+      text: 'hello',
       replyTarget: { kind: 'group_reply', chatId: 'chat-1', parentMessageId: 'bot-msg-1' },
     },
   );
@@ -126,9 +131,15 @@ void test('rejects mentioned group reply when bot message binding is missing', a
       input({ chatType: 'group', mentionedBot: true, parentMessageId: 'unknown-bot-msg' }),
     ),
     {
-      status: 'rejected',
+      seq: 1,
+      targetSessionId: null,
+      kind: 'rejected',
       reason: 'replied bot message is not bound to a known session',
-      replyTarget: { kind: 'group_reply', chatId: 'chat-1', parentMessageId: 'unknown-bot-msg' },
+      replyTarget: {
+        kind: 'group_reply',
+        chatId: 'chat-1',
+        parentMessageId: 'unknown-bot-msg',
+      },
     },
   );
 });

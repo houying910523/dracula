@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { EventType, type XEvent } from '../event/types';
-import type { LarkInput, LarkInputReceivedEvent } from '../lark/types';
+import type { InboxEvent, LarkInput } from '../lark/types';
 import { ControlEventsStore } from './control-events-store';
 import { InboxStore } from './inbox-store';
 import { storeSchemaSql } from './schema';
@@ -16,12 +16,6 @@ export type Endpoint = {
   rootMessageId: string;
   larkThreadId: string | null;
   currentSessionId: number | null;
-};
-
-export type InboxMessage = {
-  seq: number;
-  arrivalEventSeq: number | null;
-  message: LarkInput;
 };
 
 export type AppendInputResult = {
@@ -59,24 +53,31 @@ export class Store {
     return this.transaction(() => {
       const existing = this.inbox.findMessage(input.messageId);
       if (existing !== undefined) {
-        return { inputSeq: existing.inputSeq, eventSeq: existing.eventSeq, accepted: false };
+        return {
+          inputSeq: existing.inputSeq,
+          eventSeq: existing.eventSeq,
+          accepted: false,
+        };
       }
 
       const inputSeq = this.inbox.append(input, null);
       const eventSeq = this.controlEvents.append(
         {
-          eventType: EventType['lark.input.received'],
-          payload: { inputSeq, ...input } satisfies LarkInputReceivedEvent,
+          eventType: EventType['input.received'],
+          payload: {
+            seq: inputSeq,
+            ...input,
+          } as InboxEvent,
         },
-        `lark.input.received:${input.messageId}`,
+        `input.received:${input.messageId}`,
       );
       this.inbox.setArrivalEventSeq(input.messageId, eventSeq);
       return { inputSeq, eventSeq, accepted: true };
     });
   }
 
-  getInboxMessage(seq: number): InboxMessage | undefined {
-    return this.inbox.getMessage(seq);
+  getInboxEvent(seq: number): InboxEvent | undefined {
+    return this.inbox.getInboxEvent(seq);
   }
 
   appendEvent(event: XEvent): number {

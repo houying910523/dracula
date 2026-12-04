@@ -3,7 +3,7 @@ import type { ThreadReference } from '../codex/types';
 import type { Project } from '../config';
 import type { ControlResult } from '../event/event-dispatcher';
 import type { Endpoint, Store, Transaction } from '../store/store';
-import type { Session } from './types';
+import type { Session, SessionKey } from './types';
 
 export type SessionRuntime = {
   sessionId: number;
@@ -12,32 +12,24 @@ export type SessionRuntime = {
 };
 
 export class SessionManager {
-  constructor(
-    private readonly store: Store,
-    private readonly codex: CodexRpcEngine,
-  ) {}
-
-  createSession(
-    tx: Transaction,
-    endpoint: Endpoint,
-    project: Project,
-  ): ControlResult & { session: Session } {
-    throw new Error('SessionManager.createSession is not implemented');
+  private sessions: Map<SessionKey, Session>;
+  constructor(private readonly store: Store) {
+    this.sessions = new Map<SessionKey, Session>();
   }
 
-  listSessions(tx: Transaction, endpoint: Endpoint): Session[] {
-    throw new Error('SessionManager.listSessions is not implemented');
+  createSession(session: Session): void {
+    this.sessions.set(session.key, session);
   }
 
-  selectSession(
-    tx: Transaction,
-    endpoint: Endpoint,
-    sessionId: number,
-  ): ControlResult & { session: Session } {
+  listSessions(): Session[] {
+    return [...this.sessions.values()];
+  }
+
+  selectSession(sessionKey: SessionKey): Session {
     throw new Error('SessionManager.selectSession is not implemented');
   }
 
-  getSession(tx: Transaction, endpoint: Endpoint, sessionId: number): Session | undefined {
+  getSession(sessionKey: SessionKey): Session | undefined {
     throw new Error('SessionManager.getSession is not implemented');
   }
 
