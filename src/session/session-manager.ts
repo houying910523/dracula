@@ -82,10 +82,10 @@ export class SessionManager {
   }
 }
 
-function chatKey(sessionKey: Pick<SessionKey, 'openId' | 'chatId'>): string {
-  return `${sessionKey.openId}\0${sessionKey.chatId}`;
+function chatKey(sessionKey: SessionKey): string {
+  return `${sessionKey.openId}:${sessionKey.chatId}`;
 }
 
 function sessionKeyString(sessionKey: SessionKey): string {
-  return `${chatKey(sessionKey)}\0${sessionKey.messageId ?? ''}`;
+  return `${chatKey(sessionKey)}:${sessionKey.messageId ?? ''}`;
 }

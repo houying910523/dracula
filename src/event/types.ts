@@ -9,6 +9,8 @@ export enum EventType {
   'appServer.exited',
   'codex.notification',
   'codex.request',
+
+  'lark.output',
 }
 
 export type XEvent = {

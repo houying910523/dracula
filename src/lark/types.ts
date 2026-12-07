@@ -16,26 +16,18 @@ export type LarkInput = {
   receivedAt: number;
 };
 
-export type LarkTrigger =
-  | {
-      kind: 'p2p_message';
-      tenantKey: string;
-      chatId: string;
-      senderOpenId: string;
-      messageId: string;
-    }
-  | {
-      kind: 'group_topic_message';
-      tenantKey: string;
-      chatId: string;
-      senderOpenId: string;
-      messageId: string;
-      rootMessageId: string;
-      threadId?: string;
-      mentionedBot: boolean;
-    };
+export type ReplyTarget =
+  | { kind: 'p2p'; chatId: string }
+  | { kind: 'p2p_topic'; chatId: string; rootMessageId: string; threadId?: string }
+  | { kind: 'group'; chatId: string }
+  | { kind: 'group_reply'; chatId: string; parentMessageId: string };
 
 export type InboxEvent = { seq: number } & LarkInput;
+
+export type OutboxEvent = {
+  replyTarget: ReplyTarget;
+  content: string;
+};
 
 export type SentMessage = {
   messageId: string;

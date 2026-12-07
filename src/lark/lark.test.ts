@@ -5,8 +5,8 @@ import type { Config } from '../config';
 import { EventType, type XEvent } from '../event/types';
 import { Store } from '../store/store';
 import * as renderer from './lark-card-renderer';
-import { createLarkTrigger, LarkTransport, normalizeLarkMessage } from './lark';
-import type { LarkMessageEvent, LarkTrigger } from './types';
+import { createReplyTarget, LarkTransport, normalizeLarkMessage } from './lark';
+import type { LarkMessageEvent, ReplyTarget } from './types';
 
 const config: Config = {
   defaultWorkspace: '/tmp',
@@ -135,9 +135,9 @@ void test('normalizeLarkMessage strips only the current bot mention key', () => 
   assert.equal(input?.text, 'please ask @_user_2');
 });
 
-void test('createLarkTrigger derives addressable p2p and group topic triggers', () => {
+void test('createReplyTarget derives addressable p2p and group reply targets', () => {
   const p2p = normalizeLarkMessage('bot-open-id', event(), 1);
-  assert.equal(createLarkTrigger(p2p!)?.kind, 'p2p_message');
+  assert.deepEqual(createReplyTarget(p2p!), { kind: 'p2p', chatId: 'chat-1' });
 
   const group = normalizeLarkMessage(
     'bot-open-id',
@@ -151,12 +151,14 @@ void test('createLarkTrigger derives addressable p2p and group topic triggers', 
     }),
     1,
   );
-  const groupTrigger = createLarkTrigger(group!);
-  assert.equal(groupTrigger?.kind, 'group_topic_message');
-  assert.equal(groupTrigger?.kind === 'group_topic_message' && groupTrigger.mentionedBot, false);
+  assert.deepEqual(createReplyTarget(group!), {
+    kind: 'group_reply',
+    chatId: 'chat-1',
+    parentMessageId: 'root-1',
+  });
 });
 
-void test('group replies without a resolvable root do not trigger', () => {
+void test('group replies target their parent message', () => {
   const input = normalizeLarkMessage(
     'bot-open-id',
     event({
@@ -172,7 +174,11 @@ void test('group replies without a resolvable root do not trigger', () => {
   );
 
   assert.equal(input?.rootMessageId, undefined);
-  assert.equal(createLarkTrigger(input!), undefined);
+  assert.deepEqual(createReplyTarget(input!), {
+    kind: 'group_reply',
+    chatId: 'chat-1',
+    parentMessageId: 'parent-1',
+  });
 });
 
 void test('acceptMessage fetches bot identity on start and dispatches each new text input once', async (t) => {
@@ -187,6 +193,7 @@ void test('acceptMessage fetches bot identity on start and dispatches each new t
         dispatched.push(input);
         return dispatched.length;
       },
+      handle: () => () => {},
     } as never,
     renderer,
     {
@@ -212,7 +219,10 @@ void test('group text without bot mention is dispatched for router binding decis
   const transport = new LarkTransport(
     config,
     store,
-    { dispatch: (input: XEvent) => (dispatched.push(input), dispatched.length) } as never,
+    {
+      dispatch: (input: XEvent) => (dispatched.push(input), dispatched.length),
+      handle: () => () => {},
+    } as never,
     renderer,
     { client: sdk.client, wsClient: { start: async () => {}, close: () => {} } },
   );
@@ -249,21 +259,14 @@ void test('send and patch call the Lark message APIs with card content', async (
     client: sdk.client,
     wsClient: { start: async () => {}, close: () => {} },
   });
-  const p2p: LarkTrigger = {
-    kind: 'p2p_message',
-    tenantKey: 'tenant-1',
+  const p2p: ReplyTarget = {
+    kind: 'p2p',
     chatId: 'chat-1',
-    senderOpenId: 'alice',
-    messageId: 'message-1',
   };
-  const topic: LarkTrigger = {
-    kind: 'group_topic_message',
-    tenantKey: 'tenant-1',
+  const topic: ReplyTarget = {
+    kind: 'group_reply',
     chatId: 'chat-2',
-    senderOpenId: 'alice',
-    messageId: 'message-2',
-    rootMessageId: 'root-1',
-    mentionedBot: true,
+    parentMessageId: 'root-1',
   };
 
   assert.deepEqual(await transport.send(p2p, { tag: 'card' }, 'uuid-1'), {
@@ -280,4 +283,31 @@ void test('send and patch call the Lark message APIs with card content', async (
     sdk.calls.map((call) => (call as { method: string }).method),
     ['create', 'reply', 'patch'],
   );
+});
+
+void test('onOutputEvent renders reply content and sends it to the reply target', async (t) => {
+  const { store } = fixture(t);
+  const sdk = fakeClient();
+  const transport = new LarkTransport(config, store, { dispatch: () => 1 } as never, renderer, {
+    client: sdk.client,
+    wsClient: { start: async () => {}, close: () => {} },
+  });
+
+  await transport.onOutputEvent({
+    eventType: EventType['lark.output'],
+    payload: {
+      replyTarget: { kind: 'p2p', chatId: 'chat-1' },
+      content: 'hello',
+    },
+  });
+
+  assert.equal(sdk.calls.length, 1);
+  const call = sdk.calls[0] as {
+    method: string;
+    payload: { data: { receive_id: string; content: string; uuid: string } };
+  };
+  assert.equal(call.method, 'create');
+  assert.equal(call.payload.data.receive_id, 'chat-1');
+  assert.equal(JSON.parse(call.payload.data.content).elements[0].content, 'hello');
+  assert.match(call.payload.data.uuid, /^[0-9a-f-]{36}$/);
 });

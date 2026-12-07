@@ -5,42 +5,17 @@ import { EventType, type XEvent } from '../event/types';
 import { pino } from 'pino';
 import type { SessionManager } from './session-manager';
 import type { Config, Project } from '../config';
-import type { Session, SessionKey } from './types';
+import type {
+  PreparedInput,
+  ReplyTarget,
+  RoutedEvent,
+  RoutedResult,
+  Session,
+  SessionKey,
+  SessionSummary,
+} from './types';
 
-export type PreparedInput = {
-  message: LarkInput;
-  replyTarget: ReplyTarget;
-};
-
-export type ReplyTarget =
-  | { kind: 'p2p'; chatId: string }
-  | { kind: 'p2p_topic'; chatId: string; rootMessageId: string; threadId?: string }
-  | { kind: 'group'; chatId: string }
-  | { kind: 'group_reply'; chatId: string; parentMessageId: string };
-
-export type RoutedResult = {
-  targetSessionId: number | null;
-} & (
-  | { kind: 'current'; text: string }
-  | { kind: 'new'; text?: string; projectName: string }
-  | { kind: 'list_sessions'; sessions: SessionSummary[] }
-  | { kind: 'select_session'; sessionId: number }
-  | { kind: 'ignored'; reason: string }
-  | { kind: 'rejected'; reason: string }
-);
-
-export type SessionSummary = {
-  id: number;
-  projectName: string;
-  cwd: string;
-  state: Session['state'];
-  current: boolean;
-};
-
-export type RoutedEvent = RoutedResult & {
-  seq: number;
-  replyTarget: ReplyTarget;
-};
+export type { PreparedInput, ReplyTarget, RoutedEvent, RoutedResult } from './types';
 
 export type BotMessageBinding = {
   sessionId: number;
@@ -265,13 +240,15 @@ export class MessageRouter {
   }
 }
 
-function p2pSessionKey(message: LarkInput): Pick<SessionKey, 'openId' | 'chatId'> {
-  return { openId: message.senderOpenId, chatId: message.chatId };
+function p2pSessionKey(message: LarkInput): SessionKey {
+  return {
+    chatId: message.chatId,
+    openId: message.senderOpenId,
+  };
 }
 
 function groupSessionKey(message: LarkInput): SessionKey {
   return {
-    openId: '',
     chatId: message.chatId,
     messageId: message.rootMessageId ?? message.messageId,
   };
@@ -308,7 +285,11 @@ function replyTargetFor(message: LarkInput): ReplyTarget {
       parentMessageId: message.parentMessageId,
     };
   }
-  return { kind: 'group', chatId: message.chatId };
+  return {
+    kind: 'group_reply',
+    chatId: message.chatId,
+    parentMessageId: message.rootMessageId ?? message.messageId,
+  };
 }
 
 function parseCommand(text: string): { name: string; rest: string } | undefined {

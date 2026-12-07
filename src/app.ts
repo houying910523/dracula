@@ -12,8 +12,9 @@ import * as larkCardRenderer from './lark/lark-card-renderer';
 import { MessageRouter } from './session/message-router';
 import { SessionManager } from './session/session-manager';
 import { Store } from './store/store';
-import { TaskRunner } from './worker/task-runner';
+import { TaskRunner } from './task/task-runner';
 import { pino } from 'pino';
+import { TaskManager } from './task/task-manager';
 
 export class App {
   private readonly codexAppServer: CodexAppServer;
@@ -22,6 +23,7 @@ export class App {
   private readonly database: DatabaseSync;
   private readonly larkTransport: LarkTransport;
   private readonly messageRouter: MessageRouter;
+  private readonly taskManager: TaskManager;
 
   constructor(config: Config) {
     const logger = pino({ level: 'info' });
@@ -36,7 +38,8 @@ export class App {
       (event) => this.eventDispatcher.dispatch(event),
     );
     const sessionManager = new SessionManager(store);
-    const taskRunner = new TaskRunner(store, sessionManager, this.codexRpcEngine);
+    // const taskRunner = new TaskRunner(store, sessionManager, this.codexRpcEngine);
+    this.taskManager = new TaskManager(this.eventDispatcher);
     this.larkTransport = new LarkTransport(config, store, this.eventDispatcher, larkCardRenderer);
     this.messageRouter = new MessageRouter(config, store, this.eventDispatcher, sessionManager);
   }

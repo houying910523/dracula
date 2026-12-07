@@ -152,7 +152,7 @@ void test('routes normal group input by mention and bot reply binding', async ()
     targetSessionId: null,
     kind: 'ignored',
     reason: 'group message did not mention bot',
-    replyTarget: { kind: 'group', chatId: 'chat-1' },
+    replyTarget: { kind: 'group_reply', chatId: 'chat-1', parentMessageId: 'message-1' },
   });
   assert.deepEqual(await route(input({ chatType: 'group', mentionedBot: true })), {
     seq: 1,
@@ -160,7 +160,7 @@ void test('routes normal group input by mention and bot reply binding', async ()
     kind: 'new',
     text: 'hello',
     projectName: 'default',
-    replyTarget: { kind: 'group', chatId: 'chat-1' },
+    replyTarget: { kind: 'group_reply', chatId: 'chat-1', parentMessageId: 'message-1' },
   });
   const sessionManager = new SessionManager({} as Store);
   const groupSession = sessionManager.createSession({

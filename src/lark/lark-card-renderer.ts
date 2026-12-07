@@ -1,4 +1,4 @@
-import type { RunState } from '../worker/task-runner';
+import type { RunState } from '../task/task-runner';
 
 export type RunView = {
   runId: number;
@@ -49,5 +49,11 @@ export function renderRun(view: RunView): CardJson[] {
 }
 
 export function renderReply(view: ReplyView): CardJson[] {
-  throw new Error('renderReply is not implemented');
+  return [
+    {
+      config: { wide_screen_mode: true },
+      elements: [{ tag: 'markdown', content: view.text }],
+      header: { title: { tag: 'plain_text', content: view.title } },
+    },
+  ];
 }

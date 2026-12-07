@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import type { Config } from '../config';
 import type { EventDispatcher } from '../event/event-dispatcher';
-import { EventType } from '../event/types';
+import { EventType, type XEvent } from '../event/types';
 import type { Store } from '../store/store';
 import type * as LarkCardRenderer from './lark-card-renderer';
 import type { CardJson } from './lark-card-renderer';
@@ -10,8 +11,9 @@ import type {
   LarkClient,
   LarkInput,
   LarkMessageEvent,
-  LarkTrigger,
   LarkWsClient,
+  OutboxEvent,
+  ReplyTarget,
   SentMessage,
 } from './types';
 import { pino } from 'pino';
@@ -48,7 +50,6 @@ export class LarkTransport {
         loggerLevel: Lark.LoggerLevel.info,
         source: 'dracula',
       }) as LarkWsClient);
-    void this.renderer;
   }
 
   async start(): Promise<void> {
@@ -59,23 +60,36 @@ export class LarkTransport {
       },
     });
     await this.wsClient.start({ eventDispatcher });
+
+    this.dispatcher.handle(EventType['lark.output'], (event) => this.onOutputEvent(event));
   }
 
   async stop(): Promise<void> {
     this.wsClient.close({ force: true });
   }
 
-  async send(trigger: LarkTrigger, card: CardJson, uuid: string): Promise<SentMessage> {
+  async onOutputEvent(event: XEvent): Promise<void> {
+    const payload = event.payload as OutboxEvent;
+    const cards = this.renderer.renderReply({ title: 'Dracula', text: payload.content });
+    for (const card of cards) {
+      await this.send(payload.replyTarget, card, randomUUID());
+    }
+  }
+
+  async send(target: ReplyTarget, card: CardJson, uuid: string): Promise<SentMessage> {
     const content = JSON.stringify(card);
     const response =
-      trigger.kind === 'group_topic_message'
+      target.kind === 'group_reply' || target.kind === 'p2p_topic'
         ? await this.client.im.message.reply({
-            path: { message_id: trigger.rootMessageId },
+            path: {
+              message_id:
+                target.kind === 'group_reply' ? target.parentMessageId : target.rootMessageId,
+            },
             data: { msg_type: 'interactive', content, uuid, reply_in_thread: true },
           })
         : await this.client.im.message.create({
             params: { receive_id_type: 'chat_id' },
-            data: { receive_id: trigger.chatId, msg_type: 'interactive', content, uuid },
+            data: { receive_id: target.chatId, msg_type: 'interactive', content, uuid },
           });
     const message = response.data;
     if (!message?.message_id) {
@@ -172,14 +186,28 @@ export function normalizeLarkMessage(
   };
 }
 
-export function createLarkTrigger(input: LarkInput): LarkTrigger | undefined {
+export function createReplyTarget(input: LarkInput): ReplyTarget | undefined {
   if (input.chatType === 'p2p') {
+    const rootMessageId = input.rootMessageId ?? input.parentMessageId;
+    if (rootMessageId) {
+      return {
+        kind: 'p2p_topic',
+        chatId: input.chatId,
+        rootMessageId,
+        threadId: input.threadId,
+      };
+    }
     return {
-      kind: 'p2p_message',
-      tenantKey: input.tenantKey,
+      kind: 'p2p',
       chatId: input.chatId,
-      senderOpenId: input.senderOpenId,
-      messageId: input.messageId,
+    };
+  }
+
+  if (input.parentMessageId) {
+    return {
+      kind: 'group_reply',
+      chatId: input.chatId,
+      parentMessageId: input.parentMessageId,
     };
   }
 
@@ -188,14 +216,9 @@ export function createLarkTrigger(input: LarkInput): LarkTrigger | undefined {
   }
 
   return {
-    kind: 'group_topic_message',
-    tenantKey: input.tenantKey,
+    kind: 'group_reply',
     chatId: input.chatId,
-    senderOpenId: input.senderOpenId,
-    messageId: input.messageId,
-    rootMessageId: input.rootMessageId,
-    threadId: input.threadId,
-    mentionedBot: input.mentionedBot,
+    parentMessageId: input.rootMessageId,
   };
 }
 
