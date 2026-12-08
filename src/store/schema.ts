@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS inbox (
   -- Lark chat id where the message was received.
   chat_id TEXT NOT NULL,
   -- Lark chat type before full business routing.
-  chat_type TEXT NOT NULL CHECK (chat_type IN ('p2p', 'group')),
+  chat_type TEXT NOT NULL CHECK (chat_type IN ('p2p', 'group', 'card_action')),
   -- Root message id for topic sessions, otherwise NULL.
   root_message_id TEXT,
   -- Parent metadata is kept for later topic root resolution.

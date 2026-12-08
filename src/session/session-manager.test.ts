@@ -45,6 +45,16 @@ void test('reloads the latest p2p session after a restart', (t) => {
   assert.equal(managerWithColdCache.getChatCurrentSession('open-1', 'chat-1')?.id, second.id);
 });
 
+void test('selects a database-backed p2p session with a cold cache', (t) => {
+  const { store, manager } = fixture(t);
+  manager.createSession(chatSession('first', 'message-1'));
+  const second = manager.createSession(chatSession('second', 'message-2'));
+
+  const managerWithColdCache = new SessionManager(store);
+  managerWithColdCache.selectSession(second.id);
+  assert.equal(managerWithColdCache.getChatCurrentSession('open-1', 'chat-1')?.id, second.id);
+});
+
 void test('caches a group session by chat and root message', (t) => {
   const { manager } = fixture(t);
   const session = manager.createSession({

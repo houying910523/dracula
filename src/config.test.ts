@@ -53,6 +53,7 @@ void test('loadConfig merges json and env and normalizes directories', async (t)
           workspace: files.project,
         },
       ],
+      databasePath: '.data/dracula.sqlite',
     }),
   );
   env(t, {
@@ -67,6 +68,7 @@ void test('loadConfig merges json and env and normalizes directories', async (t)
     databasePath: '.data/dracula.sqlite',
     larkAppId: 'app-id',
     larkAppSecret: 'app-secret',
+    larkHost: 'https://fsopen.bytedance.net',
     codexBin: 'codex',
     codexTransport: undefined,
   });
@@ -95,6 +97,28 @@ void test('loadConfig accepts optional codex settings', async (t) => {
   assert.equal(config.codexBin, '/opt/codex');
   assert.equal(config.codexTransport, 'websocket');
   assert.deepEqual(config.projects, []);
+});
+
+void test('loadConfig prefers json databasePath over environment', async (t) => {
+  const files = await fixture(t);
+  const jsonPath = `${files.dir}/from-config.sqlite`;
+  const envPath = `${files.dir}/from-env.sqlite`;
+  await writeFile(
+    files.configPath,
+    JSON.stringify({
+      defaultWorkspace: files.workspace,
+      projects: [],
+      databasePath: jsonPath,
+    }),
+  );
+  env(t, {
+    DRACULA_CONFIG: files.configPath,
+    DRACULA_DB: envPath,
+    LARK_APP_ID: 'app-id',
+    LARK_APP_SECRET: 'app-secret',
+  });
+
+  assert.equal((await loadConfig()).databasePath, jsonPath);
 });
 
 void test('loadConfig requires lark credentials from env', async (t) => {

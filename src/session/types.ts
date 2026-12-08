@@ -29,7 +29,8 @@ export type CommandEvent = {
   command:
     | { type: 'create_session'; projectName?: string; cwd?: string }
     | { type: 'select_session'; sessionId: number }
-    | { type: 'list_session'; pageNo: number; pageSize: number };
+    | { type: 'list_session'; pageNo: number; pageSize: number }
+    | { type: 'list_projects' };
 };
 
 export type UserInputEvent = {

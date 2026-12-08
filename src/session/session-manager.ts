@@ -41,6 +41,7 @@ export class SessionManager {
     if (!session) {
       return undefined;
     }
+    this.addSession(session);
     if (session.kind === 'chat') {
       this.currentByChat.set(chatCacheKey(session), sessionId);
     }

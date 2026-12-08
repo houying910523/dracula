@@ -49,8 +49,8 @@
   `{ eventType, payload }` 形式分发 `codex.notification`、`codex.request` 和
   `appServer.unavailable`。
 - `LarkTransport` 已接入长连接、Bot 身份、消息去重、基础发送/patch；`MessageRouter` 已处理
-  `/new`、`/sessions`、`/use` 和输入路由，但 `/new` 未知项目会回退默认项目，且未实现
-  运行中禁止切换等任务状态规则。`SessionManager` 已实现基础会话创建/查询/切换；
+  `/new`、`/sessions`、`/use`、`/projects` 和输入路由，私聊首次普通输入会自动创建默认会话，
+  但 `/new` 未知项目会回退默认项目，且未实现运行中禁止切换等任务状态规则。`SessionManager` 已实现基础会话创建/查询/切换；
   `TaskRunner` 仍是占位实现，`TaskManager` 只注册 `input.routed` 处理器且不执行任务。
 - `App` 已装配上述模块并按 EventDispatcher、AppServer、RpcEngine、LarkTransport 的顺序启动；
   退出时反向 stop，并关闭数据库。恢复扫描、shutdown 事件和投递 worker 尚未实现。

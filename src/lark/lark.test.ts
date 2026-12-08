@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import type { CardActionEvent } from '@larksuiteoapi/node-sdk';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import type { Config } from '../config';
 import { EventType, type XEvent } from '../event/types';
+import { EventDispatcher } from '../event/event-dispatcher';
 import { Store } from '../store/store';
+import { MessageRouter } from '../session/message-router';
+import { SessionManager } from '../session/session-manager';
 import * as renderer from './lark-card-renderer';
 import { createReplyTarget, LarkTransport, normalizeLarkMessage } from './lark';
 import type { LarkMessageEvent, ReplyTarget } from './types';
@@ -251,6 +255,33 @@ void test('group text without bot mention is dispatched for router binding decis
   assert.equal(dispatched.length, 1);
   assert.equal(dispatched[0]?.eventType, EventType['input.received']);
   assert.equal((dispatched[0]?.payload as { mentionedBot?: boolean }).mentionedBot, false);
+});
+
+void test('card action pagination routes through the session command', async (t) => {
+  const { store } = fixture(t);
+  const dispatcher = new EventDispatcher();
+  const outputs: XEvent[] = [];
+  dispatcher.handle(EventType['lark.output'], (event) => {
+    outputs.push(event);
+  });
+  new MessageRouter(config, store, dispatcher, new SessionManager(store));
+  const sdk = fakeClient();
+  const transport = new LarkTransport(config, store, dispatcher, renderer, {
+    client: sdk.client,
+    wsClient: { start: async () => {}, close: () => {} },
+  });
+
+  dispatcher.start();
+  await transport.acceptCardAction({
+    messageId: 'card-message-1',
+    chatId: 'chat-1',
+    operator: { openId: 'sender-open-id' },
+    action: { value: { action: 'sessions', pageNo: 2 }, tag: 'button' },
+  } satisfies CardActionEvent);
+  await dispatcher.stop();
+
+  assert.equal(outputs.length, 1);
+  assert.ok(outputs[0]?.payload.card);
 });
 
 void test('onOutputEvent renders reply content and sends it to the reply target', async (t) => {

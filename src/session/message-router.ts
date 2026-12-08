@@ -47,7 +47,7 @@ export class MessageRouter {
     }
     const replyTarget = replyTargetFor(inboxMessage);
     const parsed = this.parseInput(inboxMessage);
-    this.logger.info({ inputSeq: payload.seq, parsed }, 'input parsed');
+    this.logger.info({ inputSeq: payload.seq, eventKind: parsed.kind }, 'input parsed');
 
     if (parsed.kind === 'error') {
       this.dispatcher.dispatch({
@@ -66,7 +66,10 @@ export class MessageRouter {
       if (!routedEvent) {
         return;
       }
-      this.logger.info(routedEvent, 'user input event routed to ' + routedEvent.sessionId);
+      this.logger.info(
+        { inputSeq: routedEvent.seq, sessionId: routedEvent.sessionId },
+        'user input event routed',
+      );
       this.dispatcher.dispatch({
         eventType: EventType['input.routed'],
         payload: routedEvent,
@@ -135,6 +138,20 @@ export class MessageRouter {
         } as OutboxEvent,
       });
     }
+
+    if (parsed.command.type === 'list_projects') {
+      const projects = [this.defaultProject(), ...this.config.projects];
+      const content = projects
+        .map((project) => `- ${project.name}: ${project.workspace}`)
+        .join('\n');
+      this.dispatcher.dispatch({
+        eventType: EventType['lark.output'],
+        payload: {
+          replyTarget,
+          content,
+        } as OutboxEvent,
+      });
+    }
   }
 
   private parseTargetSession(
@@ -144,7 +161,24 @@ export class MessageRouter {
   ): RoutedEvent | null {
     const getSession: () => Session | undefined = () => {
       if (parsed.chatType === 'chat') {
-        return this.sessionManager.getChatCurrentSession(parsed.openId, parsed.chatId);
+        const existing = this.sessionManager.getChatCurrentSession(parsed.openId, parsed.chatId);
+        if (existing) {
+          return existing;
+        }
+
+        const project = this.defaultProject();
+        return this.sessionManager.createSession({
+          name: '默认会话',
+          kind: 'chat',
+          replyTarget,
+          projectName: project.name,
+          cwd: project.workspace,
+          createdAt: Date.now(),
+          codexThreadId: null,
+          openId: parsed.openId,
+          chatId: parsed.chatId,
+          messageId: parsed.messageId,
+        });
       } else if (parsed.chatType === 'group' && !parsed.parentMessageId) {
         const project = this.defaultProject();
         const session = {
@@ -180,7 +214,9 @@ export class MessageRouter {
   }
 
   private parseInput(input: InboxEvent): ParsedEvent {
-    if (input.chatType === 'p2p') {
+    if (input.chatType === 'card_action') {
+      return this.parseCardAction(input);
+    } else if (input.chatType === 'p2p') {
       return this.parseP2p(input);
     } else if (input.chatType === 'group') {
       return this.parseGroup(input);
@@ -191,19 +227,21 @@ export class MessageRouter {
   }
 
   private parseP2p(message: LarkInput): ParsedEvent {
+    const commonPayload = {
+      chatId: message.chatId,
+      openId: message.senderOpenId,
+      messageId: message.messageId,
+    };
     const parsed = parseCommand(message.text);
     if (!parsed) {
       return {
         kind: 'user_input',
         chatType: 'chat',
-        chatId: message.chatId,
-        openId: message.senderOpenId,
-        messageId: message.messageId,
         text: message.text,
+        ...commonPayload,
       };
     }
 
-    this.logger.info(parsed, 'parsed command');
     if (parsed.name === 'new') {
       const project = this.resolveProject(parsed.rest);
       return {
@@ -213,9 +251,7 @@ export class MessageRouter {
           projectName: project.name,
           cwd: project.workspace,
         },
-        chatId: message.chatId,
-        openId: message.senderOpenId,
-        messageId: message.messageId,
+        ...commonPayload,
       };
     }
     if (parsed.name === 'sessions') {
@@ -226,9 +262,14 @@ export class MessageRouter {
           pageNo: (message.actionValue?.pageNo as number) ?? 1,
           pageSize: 10,
         },
-        chatId: message.chatId,
-        openId: message.senderOpenId,
-        messageId: message.messageId,
+        ...commonPayload,
+      };
+    }
+    if (parsed.name === 'projects') {
+      return {
+        kind: 'command',
+        command: { type: 'list_projects' },
+        ...commonPayload,
       };
     }
     if (parsed.name === 'use') {
@@ -245,9 +286,7 @@ export class MessageRouter {
           type: 'select_session',
           sessionId,
         },
-        chatId: message.chatId,
-        openId: message.senderOpenId,
-        messageId: message.messageId,
+        ...commonPayload,
       };
     }
     return {
@@ -272,16 +311,34 @@ export class MessageRouter {
       parentMessageId: message.parentMessageId,
       rootMessageId: message.rootMessageId,
     };
+  }
 
-    // const binding = this.botMessages.findBotMessageBinding(message.parentMessageId);
-    // const session = binding ? this.sessionManager.getSession(binding.sessionId) : undefined;
-    // if (!binding || !session) {
-    //   return {
-    //     kind: 'rejected',
-    //     reason: 'replied bot message is not bound to a known session',
-    //     targetSessionId: null,
-    //   };
-    // }
+  private parseCardAction(input: LarkInput): ParsedEvent {
+    const action = input.actionValue?.action;
+    if (action !== 'sessions') {
+      return {
+        kind: 'error',
+        msg: 'Unsupported card action',
+      };
+    }
+    const pageNo = Number(input.actionValue?.pageNo);
+    if (!Number.isInteger(pageNo) || pageNo < 1) {
+      return {
+        kind: 'error',
+        msg: 'Invalid session list page',
+      };
+    }
+    return {
+      kind: 'command',
+      command: {
+        type: 'list_session',
+        pageNo,
+        pageSize: 10,
+      },
+      chatId: input.chatId,
+      openId: input.senderOpenId,
+      messageId: input.messageId,
+    };
   }
 
   private defaultProject(): Project {

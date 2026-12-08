@@ -116,7 +116,24 @@ export class LarkTransport {
   }
 
   async acceptCardAction(action: CardActionEvent): Promise<void> {
-    this.logger.info(action, 'lark.card.action');
+    const actionValue = cardActionValue(action.action.value);
+    if (!actionValue) {
+      this.logger.warn({ messageId: action.messageId }, 'invalid card action value');
+      return;
+    }
+    const input: LarkInput = {
+      tenantKey: '',
+      messageId: `${action.messageId}`,
+      senderOpenId: action.operator.openId,
+      chatId: action.chatId,
+      chatType: 'card_action',
+      messageType: 'text',
+      text: '',
+      actionValue,
+      mentionedBot: false,
+      receivedAt: Date.now(),
+    };
+    await this.appendAndDispatchInput(input);
   }
 
   async acceptMessage(data: LarkMessageEvent): Promise<void> {
@@ -127,6 +144,10 @@ export class LarkTransport {
     if (!input) {
       return;
     }
+    await this.appendAndDispatchInput(input);
+  }
+
+  private async appendAndDispatchInput(input: LarkInput): Promise<void> {
     const result = this.store.appendInput(input);
     if (!result.accepted || !result.eventSeq) {
       this.logger.warn(result, 'appendInput not accepted');
@@ -202,6 +223,13 @@ export function normalizeLarkMessage(
 }
 
 export function createReplyTarget(input: LarkInput): ReplyTarget | undefined {
+  if (input.chatType === 'card_action') {
+    return {
+      kind: 'p2p',
+      chatId: input.chatId,
+    };
+  }
+
   if (input.chatType === 'p2p') {
     const rootMessageId = input.rootMessageId ?? input.parentMessageId;
     if (rootMessageId) {
@@ -258,4 +286,10 @@ function parseTextContent(content: string): string | undefined {
 
 function stripMentionKeys(text: string, keys: string[]): string {
   return keys.reduce((current, key) => current.replaceAll(key, ''), text);
+}
+
+function cardActionValue(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }

@@ -25,6 +25,7 @@ const projectSchema = z.object({
 const configJsonSchema = z.object({
   defaultWorkspace: z.string().min(1),
   projects: z.array(projectSchema),
+  databasePath: z.string().min(1).optional(),
   larkHost: z.string().optional(),
   codexTransport: z.enum(['stdio', 'websocket']).optional(),
 });
@@ -39,7 +40,8 @@ export async function loadConfig(): Promise<Config> {
   return {
     defaultWorkspace: await realDirectory(json.defaultWorkspace, 'defaultWorkspace'),
     projects: await realProjects(json.projects),
-    databasePath: process.env.DRACULA_DB || process.env.HOME + '/.dracula/dracula.db',
+    databasePath:
+      json.databasePath ?? process.env.DRACULA_DB ?? `${process.env.HOME}/.dracula/dracula.db`,
     larkAppId,
     larkAppSecret,
     larkHost: json.larkHost ?? 'https://fsopen.bytedance.net',
