@@ -68,7 +68,6 @@ CREATE INDEX IF NOT EXISTS inbox_arrival_event
 
 CREATE TABLE IF NOT EXISTS sessions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_key TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   chat_id TEXT NOT NULL,
   open_id TEXT,
@@ -82,7 +81,13 @@ CREATE TABLE IF NOT EXISTS sessions (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS sessions_chat
-  ON sessions(chat_id, open_id);
+  ON sessions(chat_id, open_id) WHERE kind = 'chat';
+
+CREATE UNIQUE INDEX IF NOT EXISTS sessions_chat_message
+  ON sessions(chat_id, open_id, message_id) WHERE kind = 'chat';
+
+CREATE UNIQUE INDEX IF NOT EXISTS sessions_group_root
+  ON sessions(chat_id, message_id) WHERE kind = 'group';
 
 PRAGMA user_version = 1;
 `;

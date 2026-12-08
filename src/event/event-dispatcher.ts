@@ -102,8 +102,14 @@ export class EventDispatcher {
           await handler(event);
         } catch (error) {
           this.lastError = error;
-          this.running = false;
-          return;
+          this.logger.error(
+            {
+              errorMessage: error instanceof Error ? error.message : String(error),
+              eventType: EventType[event.eventType],
+              seq: event.seq,
+            },
+            'event handler failed',
+          );
         }
       }
     } finally {

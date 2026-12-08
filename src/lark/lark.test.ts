@@ -89,6 +89,7 @@ void test('normalizeLarkMessage accepts any p2p user text message', () => {
     threadId: undefined,
     mentionedBot: false,
     receivedAt: 10,
+    actionValue: null,
   });
 });
 
@@ -275,6 +276,6 @@ void test('onOutputEvent renders reply content and sends it to the reply target'
   };
   assert.equal(call.method, 'create');
   assert.equal(call.payload.data.receive_id, 'chat-1');
-  assert.equal(JSON.parse(call.payload.data.content).elements[0].content, 'hello');
+  assert.equal(JSON.parse(call.payload.data.content).i18n_elements.zh_cn[0].content, 'hello');
   assert.match(call.payload.data.uuid, /^[0-9a-f-]{36}$/);
 });

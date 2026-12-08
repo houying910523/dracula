@@ -3,7 +3,7 @@ import type { Store } from '../store/store';
 import type { EventDispatcher } from '../event/event-dispatcher';
 import { EventType, type XEvent } from '../event/types';
 import { pino } from 'pino';
-import { sessionKey, type SessionManager } from './session-manager';
+import type { SessionManager } from './session-manager';
 import type { Config, Project } from '../config';
 import type {
   CommandEvent,
@@ -77,11 +77,6 @@ export class MessageRouter {
   private async executeCommand(parsed: CommandEvent, replyTarget: ReplyTarget): Promise<void> {
     if (parsed.command.type === 'create_session') {
       const session: Omit<Session, 'id'> = {
-        key: sessionKey({
-          kind: 'chat',
-          openId: parsed.openId,
-          chatId: parsed.chatId,
-        }),
         name: 'unknown',
         kind: 'chat',
         replyTarget,
@@ -153,11 +148,6 @@ export class MessageRouter {
       } else if (parsed.chatType === 'group' && !parsed.parentMessageId) {
         const project = this.defaultProject();
         const session = {
-          key: sessionKey({
-            kind: parsed.chatType,
-            chatId: parsed.chatId,
-            messageId: parsed.messageId,
-          }),
           name: parsed.text,
           kind: parsed.chatType,
           replyTarget,

@@ -2,13 +2,8 @@ import type { ReplyTarget } from '../lark/types';
 
 export type { ReplyTarget } from '../lark/types';
 
-export type SessionKey =
-  | { kind: 'chat'; chatId: string; openId: string }
-  | { kind: 'group'; chatId: string; messageId: string };
-
 export type Session = {
   id: number;
-  key: string;
   name: string;
   chatId: string;
   openId: string;

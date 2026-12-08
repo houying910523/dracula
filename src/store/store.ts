@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { EventType, type XEvent } from '../event/types';
 import type { InboxEvent, LarkInput } from '../lark/types';
-import type { Session, SessionKey } from '../session/types';
+import type { Session } from '../session/types';
 import { ControlEventsStore } from './control-events-store';
 import { InboxStore } from './inbox-store';
 import { storeSchemaSql } from './schema';
@@ -100,7 +100,11 @@ export class Store {
     return this.sessions.getSessionById(sessionId);
   }
 
-  getLatestSession(kind: 'chat' | 'group', sessionKey: string): Session | undefined {
-    return this.sessions.getLatestSession(kind, sessionKey);
+  getLatestChatSession(openId: string, chatId: string): Session | undefined {
+    return this.sessions.getLatestChatSession(openId, chatId);
+  }
+
+  getLatestGroupSession(chatId: string, messageId: string): Session | undefined {
+    return this.sessions.getLatestGroupSession(chatId, messageId);
   }
 }

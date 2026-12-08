@@ -1,26 +1,21 @@
 import type { Store } from '../store/store';
-import type { Session, SessionKey } from './types';
+import type { Session } from './types';
 import { pino } from 'pino';
 
 export class SessionManager {
   private readonly logger: pino.Logger = pino({ name: 'session-manager', level: 'info' });
   private readonly sessionsById = new Map<number, Session>();
-  private readonly sessionsByKey = new Map<string, Session>();
+  private readonly sessionsByGroup = new Map<string, Session>();
+
   private readonly currentByChat = new Map<string, number>();
 
   constructor(private readonly store: Store) {}
 
   createSession(session: Omit<Session, 'id'>): Session {
-    const key = sessionKey(session);
-    const existing = this.sessionsByKey.get(key);
-    if (existing) {
-      return existing;
-    }
-
     const created = this.store.persistSession(session);
     this.addSession(created);
     if (created.kind === 'chat') {
-      this.currentByChat.set(key, created.id);
+      this.currentByChat.set(chatCacheKey(created), created.id);
     }
     return created;
   }
@@ -46,20 +41,19 @@ export class SessionManager {
     if (!session) {
       return undefined;
     }
-    this.currentByChat.set(sessionKey(session), sessionId);
+    if (session.kind === 'chat') {
+      this.currentByChat.set(chatCacheKey(session), sessionId);
+    }
     return session;
   }
+
   getGroupCurrentSession(chatId: string, rootMessageId: string): Session | undefined {
-    const key = sessionKey({
-      kind: 'group',
-      chatId,
-      messageId: rootMessageId,
-    });
-    let session = this.sessionsByKey.get(key);
-    if (session) {
-      return session;
+    const cached = this.sessionsByGroup.get(groupCacheKey(chatId, rootMessageId));
+    if (cached) {
+      return cached;
     }
-    session = this.store.getLatestSession('group', key);
+
+    const session = this.store.getLatestGroupSession(chatId, rootMessageId);
     if (session) {
       this.addSession(session);
     }
@@ -67,17 +61,13 @@ export class SessionManager {
   }
 
   getChatCurrentSession(openId: string, chatId: string): Session | undefined {
-    const key = sessionKey({
-      kind: 'chat',
-      openId,
-      chatId,
-    });
+    const key = chatCacheKey({ chatId, openId });
     const sessionId = this.currentByChat.get(key);
     if (sessionId !== undefined) {
       return this.sessionsById.get(sessionId);
     }
 
-    const session = this.store.getLatestSession('chat', key);
+    const session = this.store.getLatestChatSession(openId, chatId);
     if (session) {
       this.addSession(session);
       this.currentByChat.set(key, session.id);
@@ -87,16 +77,16 @@ export class SessionManager {
 
   private addSession(session: Session): void {
     this.sessionsById.set(session.id, session);
-    this.sessionsByKey.set(sessionKey(session), session);
+    if (session.kind === 'group') {
+      this.sessionsByGroup.set(groupCacheKey(session.chatId, session.messageId), session);
+    }
   }
 }
 
-export function sessionKey(session: SessionKey): string {
-  if (session.kind === 'chat') {
-    return session.chatId + ':' + session.openId;
-  } else if (session.kind === 'group') {
-    return session.chatId + ':' + session.messageId;
-  } else {
-    throw new Error('unsupported Session.kind');
-  }
+function chatCacheKey(session: Pick<Session, 'chatId' | 'openId'>): string {
+  return `${session.chatId}:${session.openId}`;
+}
+
+function groupCacheKey(chatId: string, messageId: string): string {
+  return `${chatId}:${messageId}`;
 }

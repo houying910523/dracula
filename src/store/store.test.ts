@@ -72,10 +72,9 @@ void test('appendInput writes one control event and one inbox row, then dedupes 
   });
 });
 
-void test('persistSession stores the session name and dedupes by session key', (t) => {
+void test('persistSession stores the session name and dedupes chat sessions by identity', (t) => {
   const { database, store } = fixture(t);
   const session: Omit<Session, 'id'> = {
-    key: 'chat-1:alice',
     name: 'project-1',
     kind: 'chat',
     replyTarget: { kind: 'p2p', chatId: 'chat-1' },
@@ -91,8 +90,33 @@ void test('persistSession stores the session name and dedupes by session key', (
   store.persistSession(session);
   store.persistSession(session);
 
-  const row = database.prepare('SELECT * FROM sessions WHERE session_key = ?').get('chat-1:alice');
+  const row = database
+    .prepare('SELECT * FROM sessions WHERE chat_id = ? AND open_id = ?')
+    .get('chat-1', 'alice');
   assert.equal(row?.name, 'project-1');
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM sessions').get()?.count, 1);
+});
+
+void test('persistSession dedupes group sessions by chat and root message', (t) => {
+  const { database, store } = fixture(t);
+  const session: Omit<Session, 'id'> = {
+    name: 'group-task',
+    kind: 'group',
+    replyTarget: { kind: 'group', chatId: 'group-1' },
+    projectName: 'default',
+    cwd: '/tmp',
+    createdAt: 1,
+    codexThreadId: null,
+    openId: 'alice',
+    chatId: 'group-1',
+    messageId: 'root-1',
+  };
+
+  store.persistSession(session);
+  store.persistSession(session);
+
+  const sessionById = store.getLatestGroupSession('group-1', 'root-1');
+  assert.equal(sessionById?.name, 'group-task');
   assert.equal(database.prepare('SELECT COUNT(*) AS count FROM sessions').get()?.count, 1);
 });
 
