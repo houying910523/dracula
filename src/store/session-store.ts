@@ -9,6 +9,7 @@ export class SessionStore {
       .prepare(
         `INSERT INTO sessions (
           session_key,
+          name,
           chat_id,
           open_id,
           message_id,
@@ -18,11 +19,12 @@ export class SessionStore {
           project_name,
           cwd,
           created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_key) DO NOTHING`,
       )
       .run(
         session.key,
+        session.name,
         session.chatId,
         session.openId ?? '',
         session.messageId ?? '',

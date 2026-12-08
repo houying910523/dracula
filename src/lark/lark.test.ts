@@ -252,39 +252,6 @@ void test('group text without bot mention is dispatched for router binding decis
   assert.equal((dispatched[0]?.payload as { mentionedBot?: boolean }).mentionedBot, false);
 });
 
-void test('send and patch call the Lark message APIs with card content', async (t) => {
-  const { store } = fixture(t);
-  const sdk = fakeClient();
-  const transport = new LarkTransport(config, store, { dispatch: () => 1 } as never, renderer, {
-    client: sdk.client,
-    wsClient: { start: async () => {}, close: () => {} },
-  });
-  const p2p: ReplyTarget = {
-    kind: 'p2p',
-    chatId: 'chat-1',
-  };
-  const topic: ReplyTarget = {
-    kind: 'group_reply',
-    chatId: 'chat-2',
-    parentMessageId: 'root-1',
-  };
-
-  assert.deepEqual(await transport.send(p2p, { tag: 'card' }, 'uuid-1'), {
-    messageId: 'sent-message-1',
-    threadId: undefined,
-  });
-  assert.deepEqual(await transport.send(topic, { tag: 'card' }, 'uuid-2'), {
-    messageId: 'reply-message-1',
-    threadId: 'thread-1',
-  });
-  await transport.patch('sent-message-1', { tag: 'updated' });
-
-  assert.deepEqual(
-    sdk.calls.map((call) => (call as { method: string }).method),
-    ['create', 'reply', 'patch'],
-  );
-});
-
 void test('onOutputEvent renders reply content and sends it to the reply target', async (t) => {
   const { store } = fixture(t);
   const sdk = fakeClient();

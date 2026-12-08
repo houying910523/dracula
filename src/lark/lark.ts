@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import type { CardActionEvent } from '@larksuiteoapi/node-sdk';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import type { Config } from '../config';
 import type { EventDispatcher } from '../event/event-dispatcher';
 import { EventType, type XEvent } from '../event/types';
 import type { Store } from '../store/store';
 import type * as LarkCardRenderer from './lark-card-renderer';
-import type { CardJson } from './lark-card-renderer';
+import type { Card } from './lark-card-renderer';
 import type {
   InboxEvent,
   LarkClient,
@@ -58,6 +59,9 @@ export class LarkTransport {
       'im.message.receive_v1': async (data) => {
         await this.acceptMessage(data);
       },
+      'card.action.trigger': async (data: CardActionEvent) => {
+        await this.acceptCardAction(data);
+      },
     });
     await this.wsClient.start({ eventDispatcher });
 
@@ -70,13 +74,19 @@ export class LarkTransport {
 
   async onOutputEvent(event: XEvent): Promise<void> {
     const payload = event.payload as OutboxEvent;
-    const cards = this.renderer.renderReply({ title: 'Dracula', text: payload.content });
+    const cards = [];
+    if (payload.content) {
+      cards.push(...this.renderer.renderText({ title: 'Dracula', text: payload.content }));
+    }
+    if (payload.card) {
+      cards.push(payload.card);
+    }
     for (const card of cards) {
       await this.send(payload.replyTarget, card, randomUUID());
     }
   }
 
-  async send(target: ReplyTarget, card: CardJson, uuid: string): Promise<SentMessage> {
+  async send(target: ReplyTarget, card: Card, uuid: string): Promise<SentMessage> {
     const content = JSON.stringify(card);
     const response =
       target.kind === 'group_reply' || target.kind === 'p2p_topic'
@@ -98,11 +108,15 @@ export class LarkTransport {
     return { messageId: message.message_id, threadId: message.thread_id };
   }
 
-  async patch(messageId: string, card: CardJson): Promise<void> {
+  async patch(messageId: string, card: Card): Promise<void> {
     await this.client.im.message.patch({
       path: { message_id: messageId },
       data: { content: JSON.stringify(card) },
     });
+  }
+
+  async acceptCardAction(action: CardActionEvent): Promise<void> {
+    this.logger.info(action, 'lark.card.action');
   }
 
   async acceptMessage(data: LarkMessageEvent): Promise<void> {

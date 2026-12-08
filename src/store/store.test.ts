@@ -4,6 +4,7 @@ import { test, type TestContext } from 'node:test';
 import { EventType } from '../event/types';
 import type { LarkInput } from '../lark/types';
 import { Store } from './store';
+import type { Session } from '../session/types';
 
 function fixture(t: TestContext) {
   const database = new DatabaseSync(':memory:');
@@ -69,6 +70,30 @@ void test('appendInput writes one control event and one inbox row, then dedupes 
     seq: first.inputSeq,
     ...input(),
   });
+});
+
+void test('persistSession stores the session name and dedupes by session key', (t) => {
+  const { database, store } = fixture(t);
+  const session: Omit<Session, 'id'> = {
+    key: 'chat-1:alice',
+    name: 'project-1',
+    kind: 'chat',
+    replyTarget: { kind: 'p2p', chatId: 'chat-1' },
+    projectName: 'project-1',
+    cwd: '/tmp/project-1',
+    createdAt: 1,
+    codexThreadId: null,
+    openId: 'alice',
+    chatId: 'chat-1',
+    messageId: 'message-1',
+  };
+
+  store.persistSession(session);
+  store.persistSession(session);
+
+  const row = database.prepare('SELECT * FROM sessions WHERE session_key = ?').get('chat-1:alice');
+  assert.equal(row?.name, 'project-1');
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM sessions').get()?.count, 1);
 });
 
 void test('appendInput emits an event for unmentioned group input so router can decide binding', (t) => {

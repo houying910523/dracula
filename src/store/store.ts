@@ -96,10 +96,6 @@ export class Store {
     return this.sessions.list('chat', openId, chatId);
   }
 
-  getSession(sessionKey: string): Session | undefined {
-    return this.sessions.getSession(sessionKey);
-  }
-
   getSessionById(sessionId: number): Session | undefined {
     return this.sessions.getSessionById(sessionId);
   }

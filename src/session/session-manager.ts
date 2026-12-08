@@ -27,11 +27,10 @@ export class SessionManager {
 
   listSessions(openId: string, chatId: string): Session[] {
     const sessions = [...this.sessionsById.values()];
-    if (!sessionKey) {
+    if (!sessions) {
       return sessions;
     }
-    // this.store.listChatSessions(sessionKey.openId, sessionKey.chatId)
-    return sessions.filter((session) => session.openId === openId && session.chatId === chatId);
+    return this.store.listChatSessions(openId, chatId);
   }
 
   getSession(sessionId: number): Session | undefined {

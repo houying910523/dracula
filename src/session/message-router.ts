@@ -14,6 +14,7 @@ import type {
   SessionSummary,
   UserInputEvent,
 } from './types';
+import { renderSessionList } from '../lark/lark-card-renderer';
 
 export type BotMessageBinding = {
   sessionId: number;
@@ -65,6 +66,7 @@ export class MessageRouter {
       if (!routedEvent) {
         return;
       }
+      this.logger.info(routedEvent, 'user input event routed to ' + routedEvent.sessionId);
       this.dispatcher.dispatch({
         eventType: EventType['input.routed'],
         payload: routedEvent,
@@ -110,16 +112,33 @@ export class MessageRouter {
       const session = this.sessionManager.selectSession(parsed.command.sessionId);
       const content =
         session !== undefined
-          ? `已选择会话 ${session.name} 开启新会话`
+          ? `已选择会话 ${session.name ?? session.id} 开启新会话`
           : `未找到会话 ${parsed.command.sessionId}`;
       this.dispatcher.dispatch({
         eventType: EventType['lark.output'],
         payload: {
-          replyTarget: replyTarget,
-          content: content,
+          replyTarget,
+          content,
         } as OutboxEvent,
       });
       return;
+    }
+
+    if (parsed.command.type === 'list_session') {
+      const sessions = this.sessionManager.listSessions(parsed.openId, parsed.chatId);
+      const current = this.sessionManager.getChatCurrentSession(parsed.openId, parsed.chatId);
+      this.dispatcher.dispatch({
+        eventType: EventType['lark.output'],
+        payload: {
+          replyTarget,
+          title: '',
+          card: renderSessionList(
+            sessions.map((session) => summarizeSession(session, session.id === current?.id)),
+            parsed.command.pageNo,
+            parsed.command.pageSize,
+          ),
+        } as OutboxEvent,
+      });
     }
   }
 
@@ -214,7 +233,7 @@ export class MessageRouter {
         kind: 'command',
         command: {
           type: 'list_session',
-          pageNo: message.actionValue?.page as number,
+          pageNo: (message.actionValue?.pageNo as number) ?? 1,
           pageSize: 10,
         },
         chatId: message.chatId,

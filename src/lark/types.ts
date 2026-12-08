@@ -1,4 +1,5 @@
 import type * as Lark from '@larksuiteoapi/node-sdk';
+import type { Card } from './lark-card-renderer';
 
 export type LarkInput = {
   tenantKey: string;
@@ -27,7 +28,9 @@ export type InboxEvent = { seq: number } & LarkInput;
 
 export type OutboxEvent = {
   replyTarget: ReplyTarget;
-  content: string;
+  title: string;
+  content?: string;
+  card?: Card;
 };
 
 export type SentMessage = {
