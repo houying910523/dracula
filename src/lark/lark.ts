@@ -183,6 +183,7 @@ export function normalizeLarkMessage(
     threadId: data.message.thread_id,
     mentionedBot: botMentionKeys.length > 0,
     receivedAt: now,
+    actionValue: null,
   };
 }
 

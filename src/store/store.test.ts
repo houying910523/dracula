@@ -23,6 +23,7 @@ function input(overrides: Partial<LarkInput> = {}): LarkInput {
     mentionedBot: true,
     text: 'hello',
     receivedAt: 1,
+    actionValue: null,
     ...overrides,
   };
 }

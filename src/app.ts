@@ -6,13 +6,11 @@ import { CodexAppServer } from './codex/codex-app-server';
 import { CodexRpcEngine } from './codex/codex-rpc-engine';
 import type { Config } from './config';
 import { EventDispatcher } from './event/event-dispatcher';
-import { EventType } from './event/types';
 import { LarkTransport } from './lark/lark';
 import * as larkCardRenderer from './lark/lark-card-renderer';
 import { MessageRouter } from './session/message-router';
 import { SessionManager } from './session/session-manager';
 import { Store } from './store/store';
-import { TaskRunner } from './task/task-runner';
 import { pino } from 'pino';
 import { TaskManager } from './task/task-manager';
 
@@ -39,7 +37,7 @@ export class App {
     );
     const sessionManager = new SessionManager(store);
     // const taskRunner = new TaskRunner(store, sessionManager, this.codexRpcEngine);
-    this.taskManager = new TaskManager(this.eventDispatcher);
+    this.taskManager = new TaskManager(this.eventDispatcher, sessionManager);
     this.larkTransport = new LarkTransport(config, store, this.eventDispatcher, larkCardRenderer);
     this.messageRouter = new MessageRouter(config, store, this.eventDispatcher, sessionManager);
   }

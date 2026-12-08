@@ -1,21 +1,19 @@
-import type { InboxEvent, LarkInput } from '../lark/types';
-import type { Store, Transaction } from '../store/store';
+import type { InboxEvent, LarkInput, OutboxEvent } from '../lark/types';
+import type { Store } from '../store/store';
 import type { EventDispatcher } from '../event/event-dispatcher';
 import { EventType, type XEvent } from '../event/types';
 import { pino } from 'pino';
-import type { SessionManager } from './session-manager';
+import { sessionKey, type SessionManager } from './session-manager';
 import type { Config, Project } from '../config';
 import type {
-  PreparedInput,
+  CommandEvent,
+  ParsedEvent,
   ReplyTarget,
   RoutedEvent,
-  RoutedResult,
   Session,
-  SessionKey,
   SessionSummary,
+  UserInputEvent,
 } from './types';
-
-export type { PreparedInput, ReplyTarget, RoutedEvent, RoutedResult } from './types';
 
 export type BotMessageBinding = {
   sessionId: number;
@@ -46,212 +44,251 @@ export class MessageRouter {
     if (!inboxMessage) {
       throw new Error(`Inbox message not found: ${payload.seq}`);
     }
-    const prepared = await this.prepareInput(inboxMessage);
-    const routed = this.store.transaction((tx) => this.routeInput(tx, prepared));
-    if (routed.kind === 'rejected' || routed.kind === 'ignored') {
-      this.logger.warn(routed, 'input ' + routed.kind);
+    const replyTarget = replyTargetFor(inboxMessage);
+    const parsed = this.parseInput(inboxMessage);
+    this.logger.info({ inputSeq: payload.seq, parsed }, 'input parsed');
+
+    if (parsed.kind === 'error') {
+      this.dispatcher.dispatch({
+        eventType: EventType['lark.output'],
+        payload: {
+          content: parsed.msg,
+          replyTarget,
+        } as OutboxEvent,
+      });
     }
-    this.dispatcher.dispatch({
-      eventType: EventType['input.routed'],
-      payload: {
-        seq: payload.seq,
-        replyTarget: prepared.replyTarget,
-        ...routed,
-      } as RoutedEvent,
-    });
-    this.logger.info({ inputSeq: payload.seq, routed }, 'input routed');
+    if (parsed.kind === 'command') {
+      await this.executeCommand(parsed, replyTarget);
+    }
+    if (parsed.kind === 'user_input') {
+      const routedEvent = this.parseTargetSession(parsed, replyTarget, payload.seq);
+      if (!routedEvent) {
+        return;
+      }
+      this.dispatcher.dispatch({
+        eventType: EventType['input.routed'],
+        payload: routedEvent,
+      });
+    }
   }
 
-  // 队首的有界元数据准备在事务外执行，不允许后续事件越过。
-  private async prepareInput(input: InboxEvent): Promise<PreparedInput> {
+  private async executeCommand(parsed: CommandEvent, replyTarget: ReplyTarget): Promise<void> {
+    if (parsed.command.type === 'create_session') {
+      const session: Omit<Session, 'id'> = {
+        key: sessionKey({
+          kind: 'chat',
+          openId: parsed.openId,
+          chatId: parsed.chatId,
+        }),
+        name: 'unknown',
+        kind: 'chat',
+        replyTarget,
+        projectName: parsed.command.projectName ?? '',
+        cwd: parsed.command.cwd ?? '',
+        createdAt: Date.now(),
+        codexThreadId: null,
+        openId: parsed.openId,
+        chatId: parsed.chatId,
+        messageId: parsed.messageId,
+      };
+      try {
+        this.sessionManager.createSession(session);
+      } catch (e) {
+        this.logger.error({ e }, 'create session error');
+      }
+      this.dispatcher.dispatch({
+        eventType: EventType['lark.output'],
+        payload: {
+          replyTarget: replyTarget,
+          content: `已基于项目 ${parsed.command.projectName} 开启新会话`,
+        } as OutboxEvent,
+      });
+      return;
+    }
+
+    if (parsed.command.type === 'select_session') {
+      const session = this.sessionManager.selectSession(parsed.command.sessionId);
+      const content =
+        session !== undefined
+          ? `已选择会话 ${session.name} 开启新会话`
+          : `未找到会话 ${parsed.command.sessionId}`;
+      this.dispatcher.dispatch({
+        eventType: EventType['lark.output'],
+        payload: {
+          replyTarget: replyTarget,
+          content: content,
+        } as OutboxEvent,
+      });
+      return;
+    }
+  }
+
+  private parseTargetSession(
+    parsed: UserInputEvent,
+    replyTarget: ReplyTarget,
+    seq: number,
+  ): RoutedEvent | null {
+    const getSession: () => Session | undefined = () => {
+      if (parsed.chatType === 'chat') {
+        return this.sessionManager.getChatCurrentSession(parsed.openId, parsed.chatId);
+      } else if (parsed.chatType === 'group' && !parsed.parentMessageId) {
+        const project = this.defaultProject();
+        const session = {
+          key: sessionKey({
+            kind: parsed.chatType,
+            chatId: parsed.chatId,
+            messageId: parsed.messageId,
+          }),
+          name: parsed.text,
+          kind: parsed.chatType,
+          replyTarget,
+          projectName: project.name,
+          cwd: project.workspace,
+          createdAt: Date.now(),
+          codexThreadId: null,
+          openId: parsed.openId,
+          chatId: parsed.chatId,
+          messageId: parsed.messageId,
+        };
+        return this.sessionManager.createSession(session);
+      } else {
+        return this.sessionManager.getGroupCurrentSession(
+          parsed.chatId,
+          parsed.rootMessageId ?? '',
+        );
+      }
+    };
+    const session = getSession();
+    if (!session) {
+      return null;
+    }
     return {
-      message: input,
-      replyTarget: replyTargetFor(input),
+      seq,
+      replyTarget,
+      sessionId: session.id,
+      ...parsed,
     };
   }
 
-  private routeInput(_tx: Transaction, input: PreparedInput): RoutedResult {
-    const message = input.message;
-    if (message.chatType === 'p2p') {
-      return this.routeP2p(message, input.replyTarget);
-    } else if (message.chatType === 'group') {
-      return this.routeGroup(message, input.replyTarget);
+  private parseInput(input: InboxEvent): ParsedEvent {
+    if (input.chatType === 'p2p') {
+      return this.parseP2p(input);
+    } else if (input.chatType === 'group') {
+      return this.parseGroup(input);
     } else {
-      console.error(message);
-      throw new Error('unsupported chatType ' + message.chatType);
+      console.error(input);
+      throw new Error('unsupported chatType ' + input.chatType);
     }
   }
 
-  private routeP2p(message: LarkInput, replyTarget: ReplyTarget): RoutedResult {
-    const sessionKey = p2pSessionKey(message);
+  private parseP2p(message: LarkInput): ParsedEvent {
     const parsed = parseCommand(message.text);
     if (!parsed) {
-      const session =
-        this.sessionManager.getCurrentSession(sessionKey) ??
-        this.createSession({
-          key: { ...sessionKey, messageId: message.messageId },
-          kind: 'chat',
-          replyTarget,
-          project: this.defaultProject(),
-        });
       return {
-        kind: 'current',
+        kind: 'user_input',
+        chatType: 'chat',
+        chatId: message.chatId,
+        openId: message.senderOpenId,
+        messageId: message.messageId,
         text: message.text,
-        targetSessionId: session.id,
       };
     }
 
     this.logger.info(parsed, 'parsed command');
     if (parsed.name === 'new') {
       const project = this.resolveProject(parsed.rest);
-      if (!project) {
-        return {
-          kind: 'rejected',
-          reason: `Unknown project: ${parsed.rest}`,
-          targetSessionId: null,
-        };
-      }
-      const session = this.createSession({
-        key: { ...sessionKey, messageId: message.messageId },
-        kind: 'chat',
-        replyTarget,
-        project,
-      });
       return {
-        kind: 'new',
-        projectName: session.projectName,
-        targetSessionId: session.id,
+        kind: 'command',
+        command: {
+          type: 'create_session',
+          projectName: project.name,
+          cwd: project.workspace,
+        },
+        chatId: message.chatId,
+        openId: message.senderOpenId,
+        messageId: message.messageId,
       };
     }
     if (parsed.name === 'sessions') {
-      const current = this.sessionManager.getCurrentSession(sessionKey);
       return {
-        kind: 'list_sessions',
-        targetSessionId: null,
-        sessions: this.sessionManager
-          .listSessions(sessionKey)
-          .map((session) => summarizeSession(session, session.id === current?.id)),
+        kind: 'command',
+        command: {
+          type: 'list_session',
+          pageNo: message.actionValue?.page as number,
+          pageSize: 10,
+        },
+        chatId: message.chatId,
+        openId: message.senderOpenId,
+        messageId: message.messageId,
       };
     }
     if (parsed.name === 'use') {
       const sessionId = parseSessionId(parsed.rest);
       if (sessionId === undefined) {
         return {
-          kind: 'rejected',
-          reason: '/use requires a numeric session id',
-          targetSessionId: null,
+          kind: 'error',
+          msg: '/use requires a numeric session id',
         };
       }
-      const session = this.sessionManager.getSession(sessionId);
-      if (
-        !session ||
-        session.key.openId !== sessionKey.openId ||
-        session.key.chatId !== sessionKey.chatId
-      ) {
-        return {
-          kind: 'rejected',
-          reason: `Session not found: ${sessionId}`,
-          targetSessionId: null,
-        };
-      }
-      this.sessionManager.selectSession(sessionId);
       return {
-        kind: 'select_session',
-        sessionId,
-        targetSessionId: sessionId,
+        kind: 'command',
+        command: {
+          type: 'select_session',
+          sessionId,
+        },
+        chatId: message.chatId,
+        openId: message.senderOpenId,
+        messageId: message.messageId,
       };
     }
     return {
-      kind: 'rejected',
-      reason: `Unknown command: /${parsed.name}`,
-      targetSessionId: null,
+      kind: 'error',
+      msg: `Unknown command: /${parsed.name}`,
     };
   }
 
-  private routeGroup(message: LarkInput, replyTarget: ReplyTarget): RoutedResult {
-    const sessionKey = groupSessionKey(message);
+  private parseGroup(message: LarkInput): ParsedEvent {
     if (!message.mentionedBot) {
       return {
-        kind: 'ignored',
-        reason: 'group message did not mention bot',
-        targetSessionId: null,
+        kind: 'ignore',
       };
     }
-
-    if (!message.parentMessageId) {
-      const session = this.createSession({
-        key: sessionKey,
-        kind: 'group',
-        replyTarget,
-        project: this.defaultProject(),
-      });
-      return {
-        kind: 'new',
-        text: message.text,
-        projectName: session.projectName,
-        targetSessionId: session.id,
-      };
-    }
-
-    const binding = this.botMessages.findBotMessageBinding(message.parentMessageId);
-    const session = binding ? this.sessionManager.getSession(binding.sessionId) : undefined;
-    if (!binding || !session) {
-      return {
-        kind: 'rejected',
-        reason: 'replied bot message is not bound to a known session',
-        targetSessionId: null,
-      };
-    }
-
     return {
-      kind: 'current',
+      kind: 'user_input',
+      chatType: 'group',
+      chatId: message.chatId,
+      openId: message.senderOpenId,
+      messageId: message.messageId,
       text: message.text,
-      targetSessionId: session.id,
+      parentMessageId: message.parentMessageId,
+      rootMessageId: message.rootMessageId,
     };
-  }
 
-  private createSession(params: {
-    key: SessionKey;
-    kind: Session['kind'];
-    replyTarget: ReplyTarget;
-    project: Project;
-  }): Session {
-    return this.sessionManager.createSession({
-      key: params.key,
-      kind: params.kind,
-      replyTarget: params.replyTarget,
-      codexThreadId: null,
-      projectName: params.project.name,
-      cwd: params.project.workspace,
-      state: 'ready',
-      createdAt: Date.now(),
-    });
+    // const binding = this.botMessages.findBotMessageBinding(message.parentMessageId);
+    // const session = binding ? this.sessionManager.getSession(binding.sessionId) : undefined;
+    // if (!binding || !session) {
+    //   return {
+    //     kind: 'rejected',
+    //     reason: 'replied bot message is not bound to a known session',
+    //     targetSessionId: null,
+    //   };
+    // }
   }
 
   private defaultProject(): Project {
     return { name: 'default', workspace: this.config.defaultWorkspace };
   }
 
-  private resolveProject(projectName: string): Project | undefined {
+  private resolveProject(projectName: string): Project {
     if (!projectName) {
       return this.defaultProject();
     }
-    return this.config.projects.find((project) => project.name === projectName);
+    const targetProject = this.config.projects.find((project) => project.name === projectName);
+    if (!targetProject) {
+      return this.defaultProject();
+    }
+    return targetProject;
   }
-}
-
-function p2pSessionKey(message: LarkInput): SessionKey {
-  return {
-    chatId: message.chatId,
-    openId: message.senderOpenId,
-  };
-}
-
-function groupSessionKey(message: LarkInput): SessionKey {
-  return {
-    chatId: message.chatId,
-    messageId: message.rootMessageId ?? message.messageId,
-  };
 }
 
 function summarizeSession(session: Session, current: boolean): SessionSummary {
@@ -259,7 +296,6 @@ function summarizeSession(session: Session, current: boolean): SessionSummary {
     id: session.id,
     projectName: session.projectName,
     cwd: session.cwd,
-    state: session.state,
     current,
   };
 }

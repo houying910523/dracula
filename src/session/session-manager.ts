@@ -1,91 +1,103 @@
-import type { ThreadReference } from '../codex/types';
-import type { Store, Transaction } from '../store/store';
+import type { Store } from '../store/store';
 import type { Session, SessionKey } from './types';
 import { pino } from 'pino';
 
-export type SessionRuntime = {
-  sessionId: number;
-  loadedEpoch: string | null;
-  loading: Promise<ThreadReference> | null;
-};
-
 export class SessionManager {
   private readonly logger: pino.Logger = pino({ name: 'session-manager', level: 'info' });
-  private nextSessionId = 1;
   private readonly sessionsById = new Map<number, Session>();
   private readonly sessionsByKey = new Map<string, Session>();
   private readonly currentByChat = new Map<string, number>();
 
-  constructor(private readonly store: Store) {
-    void this.store;
-  }
+  constructor(private readonly store: Store) {}
 
-  createSession(session: Omit<Session, 'id'> & { id?: number }): Session {
-    const key = sessionKeyString(session.key);
+  createSession(session: Omit<Session, 'id'>): Session {
+    const key = sessionKey(session);
     const existing = this.sessionsByKey.get(key);
     if (existing) {
-      this.selectSession(existing.id);
       return existing;
     }
 
-    const created: Session = {
-      ...session,
-      id: session.id ?? this.nextSessionId++,
-    };
-    this.nextSessionId = Math.max(this.nextSessionId, created.id + 1);
-    this.sessionsById.set(created.id, created);
-    this.sessionsByKey.set(key, created);
-    this.selectSession(created.id);
+    const created = this.store.persistSession(session);
+    this.addSession(created);
+    if (created.kind === 'chat') {
+      this.currentByChat.set(key, created.id);
+    }
     return created;
   }
 
-  listSessions(sessionKey?: Pick<SessionKey, 'openId' | 'chatId'>): Session[] {
+  listSessions(openId: string, chatId: string): Session[] {
     const sessions = [...this.sessionsById.values()];
     if (!sessionKey) {
       return sessions;
     }
-    return sessions.filter(
-      (session) =>
-        session.key.openId === sessionKey.openId && session.key.chatId === sessionKey.chatId,
-    );
+    // this.store.listChatSessions(sessionKey.openId, sessionKey.chatId)
+    return sessions.filter((session) => session.openId === openId && session.chatId === chatId);
   }
 
-  selectSession(sessionId: number): Session {
+  getSession(sessionId: number): Session | undefined {
     const session = this.sessionsById.get(sessionId);
-    if (!session) {
-      throw new Error(`Session not found: ${sessionId}`);
+    if (session !== undefined) {
+      return session;
     }
-    this.currentByChat.set(chatKey(session.key), session.id);
-    this.logger.info(session, 'select session');
+    return this.store.getSessionById(sessionId);
+  }
+
+  selectSession(sessionId: number): Session | undefined {
+    const session = this.getSession(sessionId);
+    if (!session) {
+      return undefined;
+    }
+    this.currentByChat.set(sessionKey(session), sessionId);
+    return session;
+  }
+  getGroupCurrentSession(chatId: string, rootMessageId: string): Session | undefined {
+    const key = sessionKey({
+      kind: 'group',
+      chatId,
+      messageId: rootMessageId,
+    });
+    let session = this.sessionsByKey.get(key);
+    if (session) {
+      return session;
+    }
+    session = this.store.getLatestSession('group', key);
+    if (session) {
+      this.addSession(session);
+    }
     return session;
   }
 
-  getSession(sessionIdOrKey: number | SessionKey): Session | undefined {
-    if (typeof sessionIdOrKey === 'number') {
-      return this.sessionsById.get(sessionIdOrKey);
+  getChatCurrentSession(openId: string, chatId: string): Session | undefined {
+    const key = sessionKey({
+      kind: 'chat',
+      openId,
+      chatId,
+    });
+    const sessionId = this.currentByChat.get(key);
+    if (sessionId !== undefined) {
+      return this.sessionsById.get(sessionId);
     }
-    return this.sessionsByKey.get(sessionKeyString(sessionIdOrKey));
+
+    const session = this.store.getLatestSession('chat', key);
+    if (session) {
+      this.addSession(session);
+      this.currentByChat.set(key, session.id);
+    }
+    return session;
   }
 
-  getCurrentSession(sessionKey: Pick<SessionKey, 'openId' | 'chatId'>): Session | undefined {
-    const sessionId = this.currentByChat.get(chatKey(sessionKey));
-    return sessionId === undefined ? undefined : this.sessionsById.get(sessionId);
-  }
-
-  // RPC 在事务外发起；thread 关联仍须通过已入序的结果提交。
-  async ensureThread(_sessionId: number): Promise<ThreadReference> {
-    throw new Error('SessionManager.ensureThread is not implemented');
-  }
-
-  restoreSessions(_tx: Transaction): void {
-    throw new Error('SessionManager.restoreSessions is not implemented');
+  private addSession(session: Session): void {
+    this.sessionsById.set(session.id, session);
+    this.sessionsByKey.set(sessionKey(session), session);
   }
 }
 
-function chatKey(sessionKey: SessionKey): string {
-  return `${sessionKey.openId}:${sessionKey.chatId}`;
-}
-
-function sessionKeyString(sessionKey: SessionKey): string {
-  return `${chatKey(sessionKey)}:${sessionKey.messageId ?? ''}`;
+export function sessionKey(session: SessionKey): string {
+  if (session.kind === 'chat') {
+    return session.chatId + ':' + session.openId;
+  } else if (session.kind === 'group') {
+    return session.chatId + ':' + session.messageId;
+  } else {
+    throw new Error('unsupported Session.kind');
+  }
 }

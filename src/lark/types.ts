@@ -6,9 +6,10 @@ export type LarkInput = {
   eventId?: string;
   senderOpenId: string;
   chatId: string;
-  chatType: 'p2p' | 'group';
+  chatType: 'p2p' | 'group' | 'card_action';
   messageType: 'text';
   text: string;
+  actionValue: Record<string, unknown> | null;
   rootMessageId?: string;
   parentMessageId?: string;
   threadId?: string;

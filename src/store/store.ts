@@ -1,9 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { EventType, type XEvent } from '../event/types';
 import type { InboxEvent, LarkInput } from '../lark/types';
+import type { Session, SessionKey } from '../session/types';
 import { ControlEventsStore } from './control-events-store';
 import { InboxStore } from './inbox-store';
 import { storeSchemaSql } from './schema';
+import { SessionStore } from './session-store';
 
 // 事务句柄只传递给 Store 的 SQL 操作；业务方法不另开嵌套事务。
 export type Transaction = DatabaseSync;
@@ -27,6 +29,7 @@ export type AppendInputResult = {
 export class Store {
   private readonly controlEvents: ControlEventsStore;
   private readonly inbox: InboxStore;
+  private readonly sessions: SessionStore;
 
   constructor(
     private readonly database: DatabaseSync,
@@ -35,6 +38,7 @@ export class Store {
     this.database.exec(storeSchemaSql);
     this.controlEvents = new ControlEventsStore(database, processEpoch);
     this.inbox = new InboxStore(database);
+    this.sessions = new SessionStore(database);
   }
 
   transaction<T>(fn: (tx: Transaction) => T): T {
@@ -82,5 +86,25 @@ export class Store {
 
   appendEvent(event: XEvent): number {
     return this.controlEvents.append(event);
+  }
+
+  persistSession(session: Omit<Session, 'id'> & { id?: number }): Session {
+    return this.sessions.persist(session);
+  }
+
+  listChatSessions(openId: string, chatId: string): Session[] {
+    return this.sessions.list('chat', openId, chatId);
+  }
+
+  getSession(sessionKey: string): Session | undefined {
+    return this.sessions.getSession(sessionKey);
+  }
+
+  getSessionById(sessionId: number): Session | undefined {
+    return this.sessions.getSessionById(sessionId);
+  }
+
+  getLatestSession(kind: 'chat' | 'group', sessionKey: string): Session | undefined {
+    return this.sessions.getLatestSession(kind, sessionKey);
   }
 }

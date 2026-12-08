@@ -66,5 +66,23 @@ CREATE INDEX IF NOT EXISTS inbox_pending
 CREATE INDEX IF NOT EXISTS inbox_arrival_event
   ON inbox(arrival_event_seq);
 
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_key TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  open_id TEXT,
+  message_id TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('chat', 'group')),
+  reply_target TEXT NOT NULL CHECK (json_valid(reply_target)),
+  codex_thread_id TEXT,
+  project_name TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS sessions_chat
+  ON sessions(chat_id, open_id);
+
 PRAGMA user_version = 1;
 `;
