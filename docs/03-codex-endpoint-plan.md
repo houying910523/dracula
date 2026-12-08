@@ -2,7 +2,7 @@
 
 日期：2026-11-30
 
-> 2026-12-02 边界调整：本文保留为历史计划。当前采用 `Endpoint.request(method, params)`，连接、握手、请求匹配、超时和重连内化到 Endpoint；`RpcEndpoint` 基类复用公共逻辑，stdio/WebSocket 子类实现传输差异。RpcEngine 委托 Endpoint，负责上层业务方法和事件入口。下文关于 `sendFrame` 公共接口及 RpcEngine 管理连接/协议状态的设计已被替代。
+> 2026-12-08 状态更新：本文保留为历史计划。当前 `CodexEndpoint` 采用 `connect/disconnect/isConnected/sendFrame` 传输接口，`RpcEndpoint` 基类复用公共逻辑，stdio/WebSocket 子类实现传输差异。RpcEngine 负责握手、请求编号、响应匹配、超时和上层业务方法。下文关于 RpcEngine 管理连接/协议状态的早期设想与当前边界存在历史差异，以 `src/codex/codex-endpoint.ts` 和 `src/codex/codex-rpc-engine.ts` 为准。
 
 本文只定义 `src/codex/codex-app-server.ts`、`src/codex/codex-rpc-engine.ts` 以及调用方的改造目标和技术方案。它不是完整 v1 方案，也不覆盖飞书、会话、任务调度和卡片渲染。
 
@@ -269,5 +269,5 @@ node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit
 ## 9. 已知取舍
 
 - 本次只把连接层做好，不实现业务 RPC 方法。这样可以先稳定生命周期和传输边界。
-- AppServer 的异常重启、backoff、epoch 生命周期事件按 `technical-design.md` 后续补，不塞进第一版 endpoint 抽象。
+- AppServer 的异常重启、backoff、epoch 生命周期事件按 `02-technical-design.md` 后续补，不塞进第一版 endpoint 抽象。
 - WebSocket 模式保留是为了兼容现有代码和测试；首版产品默认仍应使用 stdio。

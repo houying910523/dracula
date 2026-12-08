@@ -11,7 +11,6 @@ import * as larkCardRenderer from './lark/lark-card-renderer';
 import { MessageRouter } from './session/message-router';
 import { SessionManager } from './session/session-manager';
 import { Store } from './store/store';
-import { pino } from 'pino';
 import { TaskManager } from './task/task-manager';
 
 export class App {
@@ -24,27 +23,31 @@ export class App {
   private readonly taskManager: TaskManager;
 
   constructor(config: Config) {
-    const logger = pino({ level: 'info' });
     this.eventDispatcher = new EventDispatcher();
 
+    // 初始化数据库和repository层
     mkdirSync(dirname(config.databasePath), { recursive: true });
     this.database = new DatabaseSync(config.databasePath);
     const store = new Store(this.database, randomUUID());
+
+    const sessionManager = new SessionManager(store);
+    this.taskManager = new TaskManager(this.eventDispatcher, sessionManager);
+    this.messageRouter = new MessageRouter(config, store, this.eventDispatcher, sessionManager);
+
+    // 初始化codex app-server
     this.codexAppServer = new CodexAppServer(config);
     this.codexRpcEngine = new CodexRpcEngine(
       () => this.codexAppServer.endpoint(),
       (event) => this.eventDispatcher.dispatch(event),
     );
-    const sessionManager = new SessionManager(store);
-    // const taskRunner = new TaskRunner(store, sessionManager, this.codexRpcEngine);
-    this.taskManager = new TaskManager(this.eventDispatcher, sessionManager);
+
+    // 初始化lark连接
     this.larkTransport = new LarkTransport(config, store, this.eventDispatcher, larkCardRenderer);
-    this.messageRouter = new MessageRouter(config, store, this.eventDispatcher, sessionManager);
   }
 
   async start(): Promise<void> {
     try {
-      await this.eventDispatcher.start();
+      this.eventDispatcher.start();
       await this.codexAppServer.start();
       await this.codexRpcEngine.connect();
       await this.larkTransport.start();

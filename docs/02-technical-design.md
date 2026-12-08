@@ -1,8 +1,8 @@
 # Dracula v1 技术方案
 
 日期：2026-11-30  
-需求依据：[spec.md](spec.md)  
-数据库定义：[schema.sql](schema.sql)
+需求依据：[spec.md](01-spec.md)  
+当前数据库定义：[src/store/schema.ts](src/store/schema.ts)
 
 本文定义实现结构、协议适配、事务边界和故障处理。业务规则以 spec 为准，不在本文重复命令功能表。
 
@@ -26,7 +26,7 @@
 本次已静态核实：
 
 - Node `v24.18.0` 可加载 `node:sqlite`，SQLite 版本为 `3.53.1`。
-- 本机 Codex CLI 为 `0.172.0`；通过 `app-server generate-json-schema --experimental` 核实下文的方法和字段。
+- 本机当前 PATH 中的 Codex CLI 为 `0.170.0`；协议生成脚本固定使用 `@openai/codex@0.172.0`，生成物在 `src/codex/protocol`。
 - 实际安装的飞书 SDK 为 `1.77.0`，manifest 为 `^1.66.1`；实施时固定到本次验证的版本并同步 lockfile。
 - 已核实 SDK 的 message create/reply/get/list/patch 类型、长连接接收示例及 Card 2.0 结构。
 
@@ -37,17 +37,23 @@
 当前代码处于分阶段实现中，以下为已落地边界，未列项仍以本文后续目标设计为准：
 
 - `src/event/types.ts` 定义统一事件形状：`XEvent = { eventType: EventType; payload: any }`。
-  `EventType` 目前覆盖输入、调度、app-server 生命周期和 Codex 协议事件。
+  `EventType` 目前覆盖输入、路由、调度、app-server 生命周期、Codex 协议和 Lark 输出事件。
 - `src/event/event-dispatcher.ts` 已实现内存 FIFO 单消费者分发器：`dispatch(event)` 入内存队列并返回
   自增 `seq`，`handle(type, handler)` 每个事件类型只允许一个处理器，`start/stop/dispose`
-  管理消费生命周期。
-- 当前 EventDispatcher 不接 SQLite/Store，不做消息去重、崩溃恢复、`domain_events`
-  持久化、事务内状态变更，也不区分 control event 与 notification；这些仍是后续可靠性目标。
+  管理消费生命周期；未注册处理器的事件会记录 warning 并跳过，handler 抛错会记录 `lastError`
+  并继续消费后续事件。
+- `src/store/store.ts` 已用 SQLite 持久化 `control_events`、`inbox` 和 `sessions`，`appendInput()`
+  在事务内按 `message_id` 去重并写入 `input.received` 控制事件；但该持久化事件尚未被
+  EventDispatcher 消费循环读取，崩溃恢复和应用标记仍是后续目标。
 - Codex 侧事件已统一为 `CodexEvent = XEvent`，由 `CodexRpcEngine` 以
   `{ eventType, payload }` 形式分发 `codex.notification`、`codex.request` 和
   `appServer.unavailable`。
-- `TaskRunner`、`SessionManager`、`MessageRouter`、`LarkTransport` 和 `LarkCardRenderer`
-  仍是接口/占位实现，尚未接入内存 EventDispatcher。
+- `LarkTransport` 已接入长连接、Bot 身份、消息去重、基础发送/patch；`MessageRouter` 已处理
+  `/new`、`/sessions`、`/use` 和输入路由，但 `/new` 未知项目会回退默认项目，且未实现
+  运行中禁止切换等任务状态规则。`SessionManager` 已实现基础会话创建/查询/切换；
+  `TaskRunner` 仍是占位实现，`TaskManager` 只注册 `input.routed` 处理器且不执行任务。
+- `App` 已装配上述模块并按 EventDispatcher、AppServer、RpcEngine、LarkTransport 的顺序启动；
+  退出时反向 stop，并关闭数据库。恢复扫描、shutdown 事件和投递 worker 尚未实现。
 
 ## 2. 模块拆分
 
@@ -76,22 +82,22 @@ flowchart LR
 
 实线为直接调用，虚线为提交后的观察通知。图中省略各业务模块对 Store 的普通读写边，数据所有权见下文；Store 不是执行调度器。SDK 的 LarkEventDispatcher 只解析飞书事件，项目的 EventDispatcher 统一负责有序控制分发与观察通知，不再增加独立队列组件。
 
-这些是同一进程内的模块，不是独立微服务。建议文件边界如下，协议生成代码单独放在 `../src/codex/protocol`：
+这些是同一进程内的模块，不是独立微服务。当前文件边界如下，协议生成代码放在 `src/codex/protocol`；表中职责包含尚未完成的 v1 目标，未落地项以第 1.1 节为准：
 
 | 文件 / 模块                      | 负责                                                                                    | 对外入口                                                                                                                                                                    |
 | -------------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/index.ts`                   | 配置校验、实例装配、订阅注册与清理、启动和退出；不放业务分支                            | `main()`                                                                                                                                                                    |
+| `src/index.ts`                   | 入口；配置加载和 App 装配启动                                                            | `main()`                                                                                                                                                                    |
 | `src/config.ts`                  | Zod 配置校验、`realpath`、目录可用性检查                                                | `loadConfig()`                                                                                                                                                              |
-| `src/store/store.ts`             | SQL、短事务、迁移、控制事件持久化与条件更新；不执行网络 I/O                             | `transaction(fn)`、`appendInput()`、`appendEvent()`、按业务用途的查询/写入函数                                                                                              |
-| `src/lark/lark.ts`               | SDK 生命周期、消息接入；内部投递 worker 负责展示记录、版本合并、发送/更新、限流和重试   | `start()`、`stop()`、`send()`、`patch()`、`flushDue()`                                                                                                                      |
-| `../src/session/message-router.ts`          | 由 EventDispatcher 调用，解析命令与入口，调用会话或任务 API；没有独立消费队列           | `prepareInput()`、`routeInput()`                                                                                                                                            |
-| `src/session/session-manager.ts` | 多会话注册与入口绑定、当前会话选择、Codex thread 关联与载入、会话恢复                   | `createSession()`、`listSessions()`、`selectSession()`、`getSession()`、`ensureThread()`、`restoreSessions()`                                                               |
-| `../src/task`      | 轮次执行状态机、唯一输入绑定、目录队列、补充、审批/回答、停止、恢复；没有独立事件队列   | `bindInput()`、`submitBoundInput()`、`trySendOperation()`、`approve()`、`deny()`、`answer()`、`stopRun()`、`continueRun()`、`onCodexEvent()`、`schedule()`、`recoverRuns()` |
-| `src/codex/codex-app-server.ts`  | app-server 子进程生命周期、epoch、重启与进程组清理；不提供 RPC 控制方法                 | `start()`、`stop()`                                                                                                                                                         |
+| `src/store/store.ts`             | SQLite 短事务、inbox 去重、控制事件和 session 基础读写；不执行网络 I/O                 | `transaction(fn)`、`appendInput()`、`appendEvent()`、session 查询/写入                                                                                                       |
+| `src/lark/lark.ts`               | SDK 生命周期、消息接入、Bot 身份获取、基础发送/更新；投递 worker 未实现                | `start()`、`stop()`、`send()`、`patch()`、`acceptMessage()`、`onOutputEvent()`                                                                                               |
+| `src/session/message-router.ts` | 由 EventDispatcher 调用，解析命令与入口，调用会话或任务 API；没有独立消费队列           | `onEvent()`                                                                                                                                            |
+| `src/session/session-manager.ts` | 基础会话创建、查询、当前会话选择；Codex thread 载入与恢复未实现                         | `createSession()`、`listSessions()`、`selectSession()`、`getSession()`、`getChatCurrentSession()`、`getGroupCurrentSession()`                                              |
+| `src/task`      | 轮次执行状态机、唯一输入绑定、目录队列、补充、审批/回答、停止、恢复；没有独立事件队列   | 当前 `TaskRunner` 方法为占位实现 |
+| `src/codex/codex-app-server.ts`  | app-server 子进程生命周期、epoch 与进程组清理；自动重启未实现，不提供 RPC 控制方法       | `start()`、`stop()`、`endpoint()`                                                                                                                                           |
 | `src/codex/codex-rpc-engine.ts`  | stdio 协议、握手、RPC 请求/响应与类型化控制方法；依赖 CodexAppServer 和 EventDispatcher | `startThread()`、`resumeThread()`、`startTurn()`、`steerTurn()`、`interruptTurn()`、`readThread()`、`respond()`                                                             |
 | `src/event/types.ts`             | 当前事件类型与统一事件载荷结构；Codex 事件复用该结构                                    | `EventType`、`XEvent`、`EventHandler`                                                                                                                                       |
 | `src/event/event-dispatcher.ts`  | 当前内存 FIFO 单消费者分发；不实现业务策略、持久化或观察通知                            | `dispatch()`、`handle()`、`start()`、`stop()`、`dispose()`                                                                                                                  |
-| `src/lark/lark-card-renderer.ts` | 无状态的纯渲染模块：将传入快照转换成展示视图和卡片 JSON，完成布局、转义与内容分片       | `buildRunView(snapshot)`、`renderRun(view)`、`renderReply(view)`                                                                                                            |
+| `src/lark/lark-card-renderer.ts` | 纯渲染模块：当前支持文本卡片和会话列表卡片；run 快照渲染与内容分片未实现               | `renderText()`、`renderSessionList()`                                                                                                                                        |
 
 不再保留职责混合的 Coordinator。SessionManager 写会话与入口绑定，TaskRunner 写运行、操作和交互记录；上述写入仅由 EventDispatcher 的单消费者调用。业务事务通过 Store 写展示快照/版本；LarkTransport 的投递 worker 写提交后的渲染与网络投递结果，LarkCardRenderer 不访问 Store。各模块通过构造参数接收依赖，不使用全局单例或从事件总线反查服务。
 
@@ -129,14 +135,13 @@ Renderer 抛出的格式化、布局或分片异常由该 worker 捕获并保存
 
 ### 2.4 CodexAppServer 与 CodexRpcEngine：生命周期与 RPC 分离
 
-CodexAppServer 只管理 app-server 生命周期：状态为 `stopped -> starting -> ready -> stopping -> stopped`，异常时经过 `backoff` 再启动。`start()` 在 CodexRpcEngine 完成握手后 resolve，重复调用共享同一启动过程；`stop()` 幂等，取消重启定时器，完成子进程组清理后 resolve。它不提供 thread、turn 或交互响应方法。
+CodexAppServer 只管理 app-server 生命周期：状态为 `stopped -> starting -> ready -> stopping -> stopped`。当前 `start()` 在子进程和传输入口就绪后 resolve，不等待 RPC 握手；`stop()` 幂等并完成子进程组清理。异常自动重启和 backoff 是后续目标。它不提供 thread、turn 或交互响应方法。
 
-Endpoint 负责连接、报文分帧和收发；CodexRpcEngine 负责握手、request ID、客户端 pending promise 和超时、服务端请求状态，并提供类型化控制方法。SessionManager 和 TaskRunner 依赖 CodexRpcEngine，不直接接触 CodexAppServer、ChildProcess、管道或任意 method 字符串。ready 之外的业务调用明确失败，不偷偷排队或重试执行请求。两个组件的进程通道接线由入口装配；当前代码仅声明职责和方法，传输实现留待后续完成，不增加传输插件接口。
+Endpoint 负责连接、报文分帧和收发；CodexRpcEngine 负责握手、request ID、客户端 pending promise 和超时、服务端请求状态，并提供类型化控制方法。SessionManager 和 TaskRunner 依赖 CodexRpcEngine，不直接接触 CodexAppServer、ChildProcess、管道或任意 method 字符串。ready 之外的业务调用明确失败，不偷偷排队或重试执行请求。两个组件的进程通道接线由入口装配；当前 stdio/WebSocket Endpoint 和 AppServer 子进程生命周期已实现，异常自动重启仍是后续目标。
 
 - Codex 主动发送的完整关键通知和反向请求经 Endpoint 的 `onFrame` 交给 CodexRpcEngine，立即经 EventDispatcher 追加序号。客户端 RPC 响应和超时只 resolve/reject 对应 promise，不由 Endpoint 或 RpcEngine 重复派发事件；后续通知可能先于 promise 回调执行。
 - thread 关联结果返回 SessionManager，turn/交互结果返回 TaskRunner；均携带 serverEpoch。调用方需要改变业务状态时，将结果作为业务控制事件 dispatch，不假设它与 Codex 通知保持报文接收顺序。反向审批由 TaskRunner 保存决定后回应，执行类出站帧遵守 §5.5 的发送前检查。
-- 进程退出时 CodexRpcEngine 使该 epoch 的 pending 调用失败；CodexAppServer 先发布 unavailable，再清理残留进程，确认清理后发布 exited。清理未确认时不启动替代进程，避免两个执行实例重叠。
-- CodexAppServer 只负责恢复进程可用性；由 TaskRunner 将任务标记为待确认，SessionManager 失效 thread 载入缓存，CodexRpcEngine 绝不在进程重启后自动重发任务。
+- 进程或连接失效时 CodexRpcEngine 使该 epoch 的 pending 调用失败，并分发 `appServer.unavailable`；`appServer.ready` / `appServer.exited` 事件类型已定义但当前没有发布方。由 TaskRunner 将任务标记为待确认、SessionManager 失效 thread 载入缓存，仍是后续目标；CodexRpcEngine 不会在进程重启后自动重发任务。
 
 ### 2.5 EventDispatcher：控制分发与观察通知
 
@@ -146,6 +151,7 @@ I/O 意图。当前接口与语义如下：
 ```ts
 enum EventType {
   'input.received',
+  'input.routed',
   schedule,
   'operation.send',
   shutdown,
@@ -154,6 +160,7 @@ enum EventType {
   'appServer.exited',
   'codex.notification',
   'codex.request',
+  'lark.output',
 }
 
 type XEvent = {
@@ -169,7 +176,7 @@ type EventHandler = (event: XEvent & { seq: number }) => void | Promise<void>;
 - `start()`：幂等开启消费循环；同一时间只执行一个 handler。
 - `stop()`：停止继续消费并等待当前 handler 完成；不清空队列。
 - `dispose()`：停止消费，清空队列和 handler。
-- handler 缺失或抛错时停止消费；当前不自动跳过坏事件，也不写入失败状态。
+- handler 缺失时记录 warning 并跳过该事件；handler 抛错时记录 `lastError` 并继续消费后续事件。
 
 以下为后续可靠性目标设计，尚未在当前代码中落地。
 
@@ -204,7 +211,7 @@ app-server 生命周期控制事件统一由 TaskRunner 的处理器承接，必
 当前代码仅保证单进程内存队列的 FIFO 顺序。下列基于 `domain_events.seq`、`inbox` 绑定、
 Store 事务和恢复状态的规则是后续持久化实现目标，尚未落地。
 
-- `domain_events.seq` 是服务观察顺序的唯一依据。飞书回调在一个同步短事务中追加 inbox 与 `lark.input.received`，并填写 inbox.arrival_event_seq 后 ACK；Codex stdout 解析器和其他控制事件源在完成解析时同步追加。期间不能先 await 再入序。
+- `domain_events.seq` 是服务观察顺序的唯一依据。飞书回调在一个同步短事务中追加 inbox 与 `input.received`，并填写 inbox.arrival_event_seq 后 ACK；Codex stdout 解析器和其他控制事件源在完成解析时同步追加。期间不能先 await 再入序。
 - dispatch 输入事件时由 Store.appendInput 在同事务内先按 tenant/message 唯一键判断重复；重复投递返回既有记录，不再追加控制事件。不能为同一 inbox 行建立第二个输入应用事件。
 - 单消费者严格按 seq 处理。输入由 Router 解析入口和命令后，**只由 TaskRunner.bindInput 在这条事件的应用事务中绑定 session/run/input_role**，与后续状态和 applied 标记一并提交。接收插入 inbox 不是绑定点。
 - 输入事件排在 completed 前，则绑定该旧 run 为补充；即使随后发送 steer 时它已结束，也只能提示未送达，不能新开任务。completed 排在输入前，则该输入按空闲状态成为新轮次。按本服务观察顺序，不假定飞书发送时间与 Codex 时间戳可比较。
@@ -249,7 +256,7 @@ CodexRpcEngine 发布的协议事件载荷放在 `payload` 中。未知通知记
 
 ## 3. 飞书接入与入口解析
 
-详细边界以 [lark-integration-spec.md](lark-integration-spec.md) 为准。本章只保留与整体架构相关的摘要；实现时不要把当前代码里的命名视为强约束。
+详细边界以 [lark-integration-spec.md](05-lark-integration-spec.md) 为准。本章只保留与整体架构相关的摘要；实现时不要把当前代码里的命名视为强约束。
 
 ### 3.1 接入配置
 
@@ -573,7 +580,7 @@ SessionManager 只报告会话载入结果并维护 session 可用性；**所有
 
 ## 6. 数据库设计
 
-完整可执行 DDL 位于 [schema.sql](schema.sql)，使用 SQLite STRICT 表、外键及部分唯一索引。所有时间为 UTC epoch 毫秒。展示 ID 使用 `S<整数>`、`T<整数>`、`R<整数>`；内部 Codex ID 与展示 ID 分离。
+以下为 v1 目标数据库设计，尚未有完整可执行 DDL 文件。当前已实现的 SQLite STRICT DDL 位于 [src/store/schema.ts](src/store/schema.ts)，仅包含 `control_events`、`inbox`、`sessions` 三张表；目标中的 `domain_events` 对应当前 `control_events`。所有时间为 UTC epoch 毫秒。展示 ID 使用 `S<整数>`、`T<整数>`、`R<整数>`；内部 Codex ID 与展示 ID 分离。
 
 ### 6.1 表与关系
 
@@ -708,11 +715,13 @@ patch 超时不并发发送下一版；先 get 核对卡片中的版本标记。
 ```json
 {
   "defaultWorkspace": "/absolute/path/assistant",
-  "projects": [{ "name": "dracula", "workspace": "/absolute/path/dracula" }]
+  "databasePath": "/absolute/path/dracula.db",
+  "projects": [{ "name": "dracula", "workspace": "/absolute/path/dracula" }],
+  "codexTransport": "stdio"
 }
 ```
 
-必需环境变量为 `LARK_APP_ID`、`LARK_APP_SECRET`。可选 `DRACULA_CONFIG` 指定配置路径、`CODEX_BIN` 指定二进制，默认分别为 `./config.json`、PATH 中的 `codex`。数据目录固定为项目 `.data`，不首版暴露额外调参面板。
+必需环境变量为 `LARK_APP_ID`、`LARK_APP_SECRET`。可选 `DRACULA_CONFIG` 指定配置路径、`CODEX_BIN` 指定二进制、`DRACULA_DB` 指定 SQLite 路径，默认分别为 `./config.json`、PATH 中的 `codex`、`~/.dracula/dracula.db`；`config.json` 的 `databasePath` 优先于环境变量默认值。当前配置还支持 `codexTransport: "stdio" | "websocket"`，缺省为 stdio。不首版暴露额外调参面板。
 
 启动顺序：配置/目录校验 → 数据库迁移 → 创建 EventDispatcher 及各模块 → 隔离旧进程未应用事件并恢复会话/run → 启动新进程的统一消费者（调度屏障仍关闭）→ Codex 握手 → 飞书接收 → 开启调度、渲染和投递。握手不依赖已开放调度；进程 ready 和应用级 ready 都满足才启动新任务。
 
@@ -780,7 +789,7 @@ Pino 日志固定带 `endpointId/sessionId/runId/messageId/operationId/serverEpo
 - 已验证入口外键隔离、session/cwd 互斥、队列释放、消息去重、审批 CAS、每题唯一答案和投递唯一键。
 - 本轮另用 SQLite 参考时序模型验证输入/终态两种顺序、不可变绑定、prepared 取消、停止后绑定 turn、未送达约束保留、失败释放目录及渲染异常隔离；这是设计模型检查，不是尚未实现的服务集成测试。
 - `integrity_check` 与 `foreign_key_check` 通过；文档本地链接与代码块完整性检查通过。
-- 尚未实现服务代码，未执行真实飞书发送、Codex 任务或故障注入；11.1 与 11.2 是实施后的验证要求。
+- 当前已实现配置、SQLite 基础表、EventDispatcher、AppServer/RpcEngine、Lark 基础接入和部分会话路由；TaskRunner、投递 worker、恢复扫描和真实任务链路尚未实现。未执行真实飞书发送、Codex 任务或故障注入；11.1 与 11.2 中未实现部分仍是验证要求。
 
 ## 12. 接口资料
 

@@ -76,7 +76,7 @@ Lark Transport 只负责：
 - 接收飞书实时事件。
 - 校验并标准化消息事实。
 - 去重和持久化 inbox。
-- 投递内部 `lark.input.received` 事件。
+- 投递内部 `input.received` 事件。
 - 根据明确的回复目标发送或更新飞书消息。
 
 Lark Transport 不负责：

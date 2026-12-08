@@ -23,7 +23,7 @@
 - 审批 / 澄清协议处理。
 - 卡片投递 worker 的合并刷新、限流、重试、替代卡片。
 - 图片、音频、文件输入。
-- 飞书卡片按钮或回调。
+- 业务卡片按钮回调；当前会话列表卡片包含分页按钮，`card.action.trigger` 仅记录日志。
 - 用户白名单、管理员权限、多租户权限体系。
 - 多 devbox 或多实例调度。
 
@@ -85,6 +85,7 @@ type LarkInput = {
 
   messageType: 'text';
   text: string;
+  actionValue: Record<string, unknown> | null;
 
   rootMessageId?: string;
   parentMessageId?: string;
@@ -199,8 +200,8 @@ p2p text message
 
 规则：
 
-1. LarkTransport 接收合法文本消息后只归一化、去重、入库并投递 `lark.input.received`，不判断话题是否已绑定。
-2. Router 消费 `lark.input.received` 时，根据 `mentionedBot`、`rootMessageId` 和已有 Conversation 绑定决定创建、继续或忽略。
+1. LarkTransport 接收合法文本消息后只归一化、去重、入库并投递 `input.received`，不判断话题是否已绑定。
+2. Router 消费 `input.received` 时，根据 `mentionedBot`、`rootMessageId` 和已有 Conversation 绑定决定创建、继续或忽略。
 3. 群聊根消息如果 @Bot，Router 可以创建或绑定一个新群话题 Conversation。
 4. 群聊话题回复如果该话题已经绑定 Conversation，Router 可以把普通文字路由给该 Conversation。
 5. 群聊话题回复如果该话题尚未绑定 Conversation，Router 只有在 @Bot 时才创建或绑定。
@@ -297,11 +298,15 @@ group topic:
 
 归一化并去重后，进入内部事件流：
 
+当前事件采用统一 `XEvent` 形状：
+
 ```ts
-type LarkInputReceivedEvent = {
-  type: 'lark.input.received';
-  inputSeq: number;
-  input: LarkInput;
+const event = {
+  eventType: EventType['input.received'],
+  payload: {
+    seq: inputSeq,
+    ...input,
+  },
 };
 ```
 
