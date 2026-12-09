@@ -180,7 +180,7 @@ void test('task runner ignores terminal follow-up requests and responses', async
   });
   await runner.handleRequest('request-late', 'item/fileChange/requestApproval', {});
   await runner.approve('request-late');
-  await runner.answer('request-late', 'question-1', 'answer');
+  await runner.answer('request-late', { 'question-1': 'answer' });
 
   assert.deepEqual(requests, []);
   assert.deepEqual(responded, []);
@@ -303,6 +303,46 @@ void test('task runner denies a pending request', async () => {
   assert.deepEqual(responses, [{ requestId: 'request-1', response: { decision: 'decline' } }]);
 });
 
+void test('task runner sends each approval or answer only once', async () => {
+  for (const action of ['approve', 'deny', 'answer'] as const) {
+    const responses: Array<{ requestId: RpcId; response: unknown }> = [];
+    const gateway: TaskGateway = {
+      ...fakeGateway(),
+      respond: async (_serverEpoch, requestId, response) => {
+        responses.push({ requestId, response });
+      },
+    };
+    const observer: TaskRunnerObserver = {
+      onStateChanged: () => {},
+      onTaskRequest: () => {},
+      onRequestResolved: () => {},
+      onNotification: () => {},
+      onResult: () => {},
+    };
+    const runner = new TaskRunner(1, '/tmp', gateway, observer);
+    const method =
+      action === 'answer' ? 'item/tool/requestUserInput' : 'item/fileChange/requestApproval';
+
+    await runner.submitInput(
+      { messageId: 'message-1', actorId: 'user-1', text: 'hello', receivedAt: 1 },
+      1,
+    );
+    await runner.handleRequest('request-1', method, {});
+    if (action === 'approve') {
+      await runner.approve('request-1', 'user-1');
+      await runner.approve('request-1', 'user-1');
+    } else if (action === 'deny') {
+      await runner.deny('request-1', 'user-1');
+      await runner.deny('request-1', 'user-1');
+    } else {
+      await runner.answer('request-1', { 'question-1': '选项 A' }, 'user-1');
+      await runner.answer('request-1', { 'question-1': '选项 A' }, 'user-1');
+    }
+
+    assert.equal(responses.length, 1);
+  }
+});
+
 void test('task runner answers a structured question', async () => {
   const responses: Array<{ requestId: string; response: unknown }> = [];
   const gateway: TaskGateway = {
@@ -325,7 +365,7 @@ void test('task runner answers a structured question', async () => {
     1,
   );
   await runner.handleRequest('request-1', 'item/tool/requestUserInput', {});
-  await runner.answer('request-1', 'question-1', 'answer', 'user-1');
+  await runner.answer('request-1', { 'question-1': 'answer' }, 'user-1');
 
   assert.deepEqual(responses, [
     {
@@ -396,7 +436,7 @@ void test('task runner builds protocol responses for permissions and elicitation
   await runner.handleRequest('elicitation-1', 'mcpServer/elicitation/request', {
     _meta: { trace: 'trace-1' },
   });
-  await runner.answer('elicitation-1', 'field-1', 'value-1', 'user-1');
+  await runner.answer('elicitation-1', { 'field-1': 'value-1' }, 'user-1');
 
   assert.deepEqual(responses, [
     {
@@ -412,6 +452,44 @@ void test('task runner builds protocol responses for permissions and elicitation
         action: 'accept',
         content: { 'field-1': 'value-1' },
         _meta: { trace: 'trace-1' },
+      },
+    },
+  ]);
+});
+
+void test('task runner submits every mcp elicitation field in one response', async () => {
+  const responses: Array<{ requestId: string; response: unknown }> = [];
+  const gateway: TaskGateway = {
+    ...fakeGateway(),
+    respond: async (_serverEpoch, requestId, response) => {
+      responses.push({ requestId: String(requestId), response });
+    },
+  };
+  const observer: TaskRunnerObserver = {
+    onStateChanged: () => {},
+    onTaskRequest: () => {},
+    onRequestResolved: () => {},
+    onNotification: () => {},
+    onResult: () => {},
+  };
+  const runner = new TaskRunner(1, '/tmp', gateway, observer);
+
+  await runner.submitInput(
+    { messageId: 'message-1', actorId: 'user-1', text: 'hello', receivedAt: 1 },
+    1,
+  );
+  await runner.handleRequest('elicitation-1', 'mcpServer/elicitation/request', {
+    _meta: null,
+  });
+  await runner.answer('elicitation-1', { city: '上海', unit: '摄氏度' }, 'user-1');
+
+  assert.deepEqual(responses, [
+    {
+      requestId: 'elicitation-1',
+      response: {
+        action: 'accept',
+        content: { city: '上海', unit: '摄氏度' },
+        _meta: null,
       },
     },
   ]);

@@ -61,6 +61,39 @@ async function processInput(
   return { events, store };
 }
 
+async function processInputs(
+  t: TestContext,
+  inputs: LarkInput[],
+): Promise<{ events: XEvent[]; store: Store }> {
+  const { router, store, events } = fixture(t);
+  for (const input of inputs) {
+    const { inputSeq } = store.appendInput(input);
+    await router.onEvent({
+      eventType: EventType['input.received'],
+      payload: { seq: inputSeq, ...input },
+    });
+  }
+  return { events, store };
+}
+
+function cardActionInput(
+  actionValue: Record<string, unknown>,
+  messageId = 'card-message-1',
+): LarkInput {
+  return {
+    tenantKey: 'tenant-1',
+    messageId,
+    senderOpenId: 'open-1',
+    chatId: 'chat-1',
+    chatType: 'card_action',
+    messageType: 'text',
+    text: '',
+    mentionedBot: false,
+    receivedAt: 1,
+    actionValue,
+  };
+}
+
 void test('first private user input creates the default session and routes the input', async (t) => {
   const { events, store } = await processInput(t, p2pInput());
   const routed = events.filter((event) => event.eventType === EventType['input.routed']);
@@ -81,4 +114,133 @@ void test('the projects command lists the default and configured workspaces', as
     outputs[0]?.payload.content,
     ['- default: /tmp/default', '- dracula: /tmp/dracula'].join('\n'),
   );
+});
+
+void test('the stop command routes to the current session task', async (t) => {
+  const { events } = await processInputs(t, [
+    p2pInput({ messageId: 'message-1', text: 'hello' }),
+    p2pInput({ messageId: 'message-2', text: '/stop' }),
+  ]);
+  const controls = events.filter((event) => event.eventType === EventType['task.control']);
+
+  assert.equal(controls.length, 1);
+  assert.deepEqual(controls[0]?.payload, {
+    seq: 2,
+    sessionId: 1,
+    action: 'stop',
+    requestId: null,
+    questionId: null,
+    answer: null,
+    responderId: 'open-1',
+    sourceMessageId: 'message-2',
+  });
+});
+
+void test('the answer command preserves request, question, and free-text answer', async (t) => {
+  const { events } = await processInputs(t, [
+    p2pInput({ messageId: 'message-1', text: 'hello' }),
+    p2pInput({ messageId: 'message-2', text: '/answer request-1 question-1 hello world' }),
+  ]);
+  const controls = events.filter((event) => event.eventType === EventType['task.control']);
+
+  assert.equal(controls.length, 1);
+  assert.deepEqual(controls[0]?.payload, {
+    seq: 2,
+    sessionId: 1,
+    action: 'answer',
+    requestId: 'request-1',
+    questionId: 'question-1',
+    answer: { 'question-1': 'hello world' },
+    responderId: 'open-1',
+    sourceMessageId: 'message-2',
+  });
+});
+
+void test('an invalid answer command returns a field-specific error', async (t) => {
+  const { events } = await processInputs(t, [
+    p2pInput({ messageId: 'message-1', text: 'hello' }),
+    p2pInput({ messageId: 'message-2', text: '/answer request-1 question-1' }),
+  ]);
+  const outputs = events.filter((event) => event.eventType === EventType['lark.output']);
+
+  assert.equal(outputs.length, 1);
+  assert.equal(outputs[0]?.payload.content, '无效的 /answer：answer 不能为空');
+  assert.equal(
+    events.some((event) => event.eventType === EventType['task.control']),
+    false,
+  );
+});
+
+void test('approval and answer card actions route as task controls', async (t) => {
+  const { events } = await processInputs(t, [
+    p2pInput({ messageId: 'message-1', text: 'hello' }),
+    cardActionInput(
+      {
+        action: 'task_request',
+        sessionId: 1,
+        requestId: 7,
+        decision: 'approve',
+      },
+      'card-message-1',
+    ),
+    cardActionInput(
+      {
+        action: 'task_answer',
+        sessionId: 1,
+        requestId: 'answer-1',
+        questionId: 'question-1',
+        answer: '选项 A',
+      },
+      'card-message-2',
+    ),
+  ]);
+  const controls = events
+    .filter((event) => event.eventType === EventType['task.control'])
+    .map((event) => event.payload);
+
+  assert.deepEqual(controls, [
+    {
+      seq: 2,
+      sessionId: 1,
+      action: 'approve',
+      requestId: 7,
+      questionId: null,
+      answer: null,
+      responderId: 'open-1',
+      sourceMessageId: 'card-message-1',
+    },
+    {
+      seq: 3,
+      sessionId: 1,
+      action: 'answer',
+      requestId: 'answer-1',
+      questionId: 'question-1',
+      answer: { 'question-1': '选项 A' },
+      responderId: 'open-1',
+      sourceMessageId: 'card-message-2',
+    },
+  ]);
+});
+
+void test('the answer command submits multiple mcp fields at once', async (t) => {
+  const { events } = await processInputs(t, [
+    p2pInput({ messageId: 'message-1', text: 'hello' }),
+    p2pInput({ messageId: 'message-2', text: '/answer request-1 city=上海 unit=摄氏度' }),
+  ]);
+  const controls = events
+    .filter((event) => event.eventType === EventType['task.control'])
+    .map((event) => event.payload);
+
+  assert.deepEqual(controls, [
+    {
+      seq: 2,
+      sessionId: 1,
+      action: 'answer',
+      requestId: 'request-1',
+      questionId: 'city',
+      answer: { city: '上海', unit: '摄氏度' },
+      responderId: 'open-1',
+      sourceMessageId: 'message-2',
+    },
+  ]);
 });

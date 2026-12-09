@@ -231,6 +231,50 @@ void test('unsupported server requests receive method-not-found and reasoning do
   assert.deepEqual(events, []);
 });
 
+void test('the accepted protocol baseline covers all notifications and requests', async (t) => {
+  const { engine, events, frames, send } = client(t);
+  await engine.connect();
+
+  const notifications: Array<[string, Record<string, unknown>]> = [
+    ['turn/started', { threadId: 't1', turn: { id: 'turn-1' } }],
+    ['turn/plan/updated', { threadId: 't1', turnId: 'turn-1', explanation: null, plan: [] }],
+    ['item/started', { threadId: 't1', turnId: 'turn-1', item: { type: 'agentMessage' } }],
+    ['item/completed', { threadId: 't1', turnId: 'turn-1', item: { type: 'agentMessage' } }],
+    ['turn/completed', { threadId: 't1', turn: { id: 'turn-1' } }],
+    ['serverRequest/resolved', { threadId: 't1', requestId: 'resolved-1' }],
+    ['thread/status/changed', { threadId: 't1', status: { type: 'idle' } }],
+    ['error', { threadId: 't1', turnId: 'turn-1', error: { message: 'boom' }, willRetry: false }],
+  ];
+  const requests: Array<[string, string]> = [
+    ['item/commandExecution/requestApproval', 'request-command'],
+    ['item/fileChange/requestApproval', 'request-file'],
+    ['item/permissions/requestApproval', 'request-permissions'],
+    ['item/tool/requestUserInput', 'request-user-input'],
+    ['mcpServer/elicitation/request', 'request-elicitation'],
+  ];
+
+  for (const [method, params] of notifications) {
+    send({ method, params });
+  }
+  send({ id: 7, method: requests[0][0], params: { threadId: 't1' } });
+  send({ id: 7, method: requests[0][0], params: { threadId: 't1' } });
+  for (const [method, requestId] of requests.slice(1)) {
+    send({ id: requestId, method, params: { threadId: 't1' } });
+  }
+  send({ id: 'unknown-request', method: 'item/tool/call', params: {} });
+  send({ method: 'item/reasoning/textDelta', params: { delta: 'private' } });
+  await nextTick();
+
+  assert.deepEqual(
+    events.map((event) => (event.payload as { method: string }).method),
+    [...notifications.map(([method]) => method), ...requests.map(([method]) => method)],
+  );
+  assert.deepEqual(frames.at(-1), {
+    id: 'unknown-request',
+    error: { code: -32601, message: 'Unsupported server request: item/tool/call' },
+  });
+});
+
 void test('only one steer per thread can be in flight and rejection does not block the next steer', async (t) => {
   const { engine, send, frames } = client(t);
   await engine.connect();

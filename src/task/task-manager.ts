@@ -7,6 +7,8 @@ import type { RoutedEvent } from '../session/types';
 import type { SessionManager } from '../session/session-manager';
 import type { Store } from '../store/store';
 import { TaskRunner } from './task-runner';
+import { renderTaskNotification, renderTaskRequest } from '../lark/lark-card-renderer';
+import { codexNotificationSchema, codexRequestSchema } from '../codex/schema';
 import type {
   TaskGateway,
   TaskInput,
@@ -14,13 +16,14 @@ import type {
   TaskRunnerObserver,
   TaskState,
 } from './types';
+import { taskControlSchema, type CodexNotificationView } from './types';
 
 export class TaskManager implements TaskRunnerObserver {
   private readonly logger: pino.Logger;
   private readonly runners = new Map<number, TaskRunner>();
   private readonly replyTargets = new Map<number, ReplyTarget>();
   private readonly threadIdToSessionId = new Map<string, number>();
-  private readonly inFlightTasks = new Set<Promise<void>>();
+  private readonly inFlightTasks = new Set<Promise<unknown>>();
   private stopping = false;
   private queueSeq = 0;
 
@@ -36,6 +39,7 @@ export class TaskManager implements TaskRunnerObserver {
       this.onCodexNotification(event),
     );
     this.dispatcher.handle(EventType['codex.request'], (event) => this.onCodexRequest(event));
+    this.dispatcher.handle(EventType['task.control'], (event) => this.onTaskControl(event));
   }
 
   onStateChanged(input: {
@@ -78,8 +82,16 @@ export class TaskManager implements TaskRunnerObserver {
       payload: input.params,
       now: Date.now(),
     });
-    const label = input.kind === 'answer' ? '回答请求' : '审批请求';
-    this.sendLarkMessage(input.sessionId, `Codex ${label}：${input.method}`);
+    this.sendLarkCard(
+      input.sessionId,
+      renderTaskRequest({
+        sessionId: input.sessionId,
+        requestId: input.requestId,
+        method: input.method,
+        kind: input.kind,
+        params: input.params,
+      }),
+    );
     this.logger.info(input, 'task request');
   }
 
@@ -111,7 +123,7 @@ export class TaskManager implements TaskRunnerObserver {
     method: string;
     params: unknown;
   }): void {
-    this.sendLarkMessage(input.sessionId, `Codex 通知：${input.method}`);
+    this.sendLarkCard(input.sessionId, renderTaskNotification(this.notificationView(input)));
     this.logger.info(input, 'task notification');
   }
 
@@ -136,7 +148,7 @@ export class TaskManager implements TaskRunnerObserver {
         ? `任务失败：${input.error}`
         : input.state === 'stopped'
           ? '任务已停止'
-          : `任务结果：${input.result}`;
+          : '任务已完成';
     this.sendLarkMessage(input.sessionId, message);
     this.logger.info(input, 'task result');
   }
@@ -226,13 +238,116 @@ export class TaskManager implements TaskRunnerObserver {
     if (runner === undefined) {
       return;
     }
+    const request = codexRequestSchema.safeParse({
+      method: payload.method,
+      params: payload.params,
+    });
+    if (!request.success) {
+      this.sendLarkMessage(sessionId, `Codex 请求格式无效：${payload.method}`);
+      this.logger.warn({ error: request.error, payload }, 'invalid codex request');
+      return;
+    }
     try {
       await this.trackTask(() =>
-        runner.handleRequest(payload.rpcId, payload.method, payload.params),
+        runner.handleRequest(payload.rpcId, payload.method, request.data.params),
       );
     } catch (error) {
       this.logger.error({ error, payload }, 'codex request handling failed');
     }
+  }
+
+  private async onTaskControl(event: XEvent): Promise<void> {
+    if (this.stopping) {
+      return;
+    }
+    const parsed = taskControlSchema.safeParse(event.payload);
+    if (!parsed.success) {
+      this.logger.warn({ error: parsed.error, payload: event.payload }, 'invalid task control');
+      return;
+    }
+    const control = parsed.data;
+    const session = this.sessionManager.getSession(control.sessionId);
+    if (session === undefined) {
+      this.logger.warn({ sessionId: control.sessionId }, 'task control has unknown session');
+      return;
+    }
+    const runner = this.runners.get(control.sessionId);
+    if (runner === undefined) {
+      this.sendLarkMessage(
+        control.sessionId,
+        control.action === 'stop' ? '当前会话没有可停止的任务' : '请求不存在或已处理',
+      );
+      return;
+    }
+
+    if (control.action === 'stop') {
+      if (this.store.getActiveTaskRun(control.sessionId) === undefined) {
+        this.sendLarkMessage(control.sessionId, '当前会话没有可停止的任务');
+        return;
+      }
+      void this.trackTask(async () => {
+        try {
+          const stopped = await runner.stop();
+          this.sendLarkMessage(
+            control.sessionId,
+            stopped ? '任务已停止' : '任务未能停止：任务已结束或状态已变化',
+          );
+        } catch (error: unknown) {
+          this.sendLarkMessage(control.sessionId, `停止任务失败：${errorMessage(error)}`);
+        }
+      });
+      return;
+    }
+
+    if (this.store.getActiveTaskRun(control.sessionId) === undefined) {
+      this.sendLarkMessage(control.sessionId, '请求不存在或已处理');
+      return;
+    }
+    if (control.requestId === null || !runner.hasRequest(control.requestId)) {
+      this.sendLarkMessage(control.sessionId, '请求已处理');
+      return;
+    }
+
+    this.store.updateTaskRequest(
+      String(control.requestId),
+      'responding',
+      control.responderId,
+      answerText(control.answer),
+      Date.now(),
+    );
+    const action = control.action;
+    const task =
+      action === 'approve'
+        ? () => runner.approve(control.requestId!, control.responderId)
+        : action === 'deny'
+          ? () => runner.deny(control.requestId!, control.responderId)
+          : () =>
+              runner.answer(
+                control.requestId!,
+                answerMap(control.questionId, control.answer),
+                control.responderId,
+              );
+    void this.trackTask(async () => {
+      try {
+        await task();
+        this.sendLarkMessage(
+          control.sessionId,
+          action === 'approve' ? '审批已提交' : action === 'deny' ? '审批已拒绝' : '答案已提交',
+        );
+      } catch (error: unknown) {
+        this.store.updateTaskRequest(
+          String(control.requestId),
+          'failed',
+          control.responderId,
+          answerText(control.answer),
+          Date.now(),
+        );
+        this.sendLarkMessage(
+          control.sessionId,
+          `${control.action === 'answer' ? '答案' : '审批'}提交失败：${errorMessage(error)}`,
+        );
+      }
+    });
   }
 
   async stop(): Promise<void> {
@@ -242,7 +357,7 @@ export class TaskManager implements TaskRunnerObserver {
     }
   }
 
-  private trackTask(task: () => Promise<void>): Promise<void> {
+  private trackTask<T>(task: () => Promise<T>): Promise<T> {
     const tracked = task().finally(() => this.inFlightTasks.delete(tracked));
     this.inFlightTasks.add(tracked);
     return tracked;
@@ -272,7 +387,8 @@ export class TaskManager implements TaskRunnerObserver {
   }
 
   private sendLarkMessage(sessionId: number, content: string): void {
-    const replyTarget = this.replyTargets.get(sessionId);
+    const replyTarget =
+      this.replyTargets.get(sessionId) ?? this.sessionManager.getSession(sessionId)?.replyTarget;
     if (replyTarget === undefined) {
       return;
     }
@@ -286,4 +402,202 @@ export class TaskManager implements TaskRunnerObserver {
       payload,
     });
   }
+
+  private sendLarkCard(sessionId: number, card: OutboxEvent['card']): void {
+    const replyTarget =
+      this.replyTargets.get(sessionId) ?? this.sessionManager.getSession(sessionId)?.replyTarget;
+    if (replyTarget === undefined) {
+      return;
+    }
+    this.dispatcher.dispatch({
+      eventType: EventType['task.output'],
+      payload: {
+        replyTarget,
+        title: 'Dracula',
+        card,
+      } satisfies OutboxEvent,
+    });
+  }
+
+  private notificationView(input: { method: string; params: unknown }): CodexNotificationView {
+    const parsed = codexNotificationSchema.safeParse({
+      method: input.method,
+      params: input.params,
+    });
+    if (!parsed.success || !validNotificationPayload(input.method, parsed.data.params)) {
+      return {
+        method: input.method,
+        title: 'Codex 通知',
+        body: `通知格式无效：${input.method}`,
+      };
+    }
+    return {
+      method: input.method,
+      title: notificationTitle(input.method),
+      body: notificationBody(input.method, parsed.data.params),
+    };
+  }
+}
+
+function notificationTitle(method: string): string {
+  if (method === 'turn/started') {
+    return '任务开始';
+  }
+  if (method === 'turn/plan/updated') {
+    return '计划更新';
+  }
+  if (method === 'item/started') {
+    return '条目开始';
+  }
+  if (method === 'item/completed') {
+    return '任务进展';
+  }
+  if (method === 'turn/completed') {
+    return '任务完成';
+  }
+  if (method === 'serverRequest/resolved') {
+    return '请求已解决';
+  }
+  if (method === 'thread/status/changed') {
+    return '线程状态';
+  }
+  if (method === 'error') {
+    return 'Codex 错误';
+  }
+  return 'Codex 通知';
+}
+
+function validNotificationPayload(method: string, params: unknown): boolean {
+  if (!isRecord(params) || typeof params.threadId !== 'string' || params.threadId.length === 0) {
+    return false;
+  }
+  if (method === 'item/completed' || method === 'item/started') {
+    return isRecord(params.item) && typeof params.item.type === 'string';
+  }
+  if (method === 'turn/plan/updated') {
+    return Array.isArray(params.plan);
+  }
+  if (method === 'serverRequest/resolved') {
+    return typeof params.requestId === 'string' || typeof params.requestId === 'number';
+  }
+  if (method === 'error') {
+    return isRecord(params.error) && typeof params.error.message === 'string';
+  }
+  if (method === 'thread/status/changed') {
+    return isRecord(params.status);
+  }
+  return true;
+}
+
+function notificationBody(method: string, params: Record<string, unknown>): string {
+  if (method === 'item/completed' || method === 'item/started') {
+    return itemBody(params.item as Record<string, unknown>);
+  }
+  if (method === 'turn/plan/updated') {
+    const explanation = typeof params.explanation === 'string' ? params.explanation : null;
+    const plan = Array.isArray(params.plan)
+      ? params.plan
+          .filter(isRecord)
+          .filter((step) => typeof step.step === 'string')
+          .map((step) => {
+            const status = typeof step.status === 'string' ? `（${step.status}）` : '';
+            return `- ${step.step}${status}`;
+          })
+          .join('\n')
+      : '';
+    return [explanation, plan].filter((part) => part !== null && part.length > 0).join('\n');
+  }
+  if (method === 'error') {
+    const error = params.error as Record<string, unknown>;
+    const message = typeof error.message === 'string' ? error.message : '';
+    return params.willRetry === true ? `${message}\n稍后将自动重试。` : message;
+  }
+  if (method === 'serverRequest/resolved') {
+    return `请求 ${String(params.requestId)} 已解决。`;
+  }
+  if (method === 'thread/status/changed') {
+    const status = params.status as Record<string, unknown>;
+    return `线程状态：${String(status.type ?? 'unknown')}`;
+  }
+  if (method === 'turn/started') {
+    return '任务已开始。';
+  }
+  if (method === 'turn/completed') {
+    const turn = params.turn as Record<string, unknown> | undefined;
+    const status = typeof turn?.status === 'string' ? turn.status : 'completed';
+    const errorRecord = isRecord(turn?.error) ? turn.error : undefined;
+    const error = typeof errorRecord?.message === 'string' ? errorRecord.message : null;
+    return error ?? `任务终态：${status}`;
+  }
+  return '暂无可展示正文';
+}
+
+function itemBody(item: Record<string, unknown>): string {
+  const type = typeof item.type === 'string' ? item.type : 'unknown';
+  if (type === 'agentMessage' && typeof item.text === 'string') {
+    return item.text;
+  }
+  if (type === 'plan' && typeof item.text === 'string') {
+    return item.text;
+  }
+  if (type === 'reasoning' && Array.isArray(item.summary)) {
+    const summary = item.summary.filter((part) => typeof part === 'string').join('\n');
+    if (summary.length > 0) {
+      return summary;
+    }
+  }
+  if (type === 'commandExecution') {
+    const command = typeof item.command === 'string' ? item.command : null;
+    const status = typeof item.status === 'string' ? item.status : null;
+    const output = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : null;
+    return [
+      command !== null ? `命令：${command}` : null,
+      status !== null ? `状态：${status}` : null,
+      output !== null ? `输出：${output}` : null,
+    ]
+      .filter((line) => line !== null)
+      .join('\n');
+  }
+  if (type === 'fileChange' && Array.isArray(item.changes)) {
+    const changes = item.changes
+      .filter(isRecord)
+      .filter((change) => typeof change.path === 'string')
+      .map((change) => {
+        const kind = typeof change.kind === 'string' ? `（${change.kind}）` : '';
+        return `- ${change.path}${kind}`;
+      })
+      .join('\n');
+    if (changes.length > 0) {
+      return changes;
+    }
+  }
+  return `${type}：暂无可展示正文`;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function answerMap(
+  questionId: string | null,
+  answer: string | Record<string, string> | null,
+): Record<string, string> {
+  if (typeof answer === 'string' && questionId !== null) {
+    return { [questionId]: answer };
+  }
+  if (answer !== null && typeof answer === 'object') {
+    return answer;
+  }
+  return {};
+}
+
+function answerText(answer: string | Record<string, string> | null): string | null {
+  if (answer === null) {
+    return null;
+  }
+  return typeof answer === 'string' ? answer : JSON.stringify(answer);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
 }

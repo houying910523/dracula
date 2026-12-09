@@ -26,11 +26,25 @@ export type CommandEvent = {
   chatId: string;
   openId: string;
   messageId: string;
+  rootMessageId?: string;
   command:
     | { type: 'create_session'; projectName?: string; cwd?: string }
     | { type: 'select_session'; sessionId: number }
     | { type: 'list_session'; pageNo: number; pageSize: number }
-    | { type: 'list_projects' };
+    | { type: 'list_projects' }
+    | { type: 'stop_task'; sessionId?: number }
+    | {
+        type: 'respond_task';
+        sessionId?: number;
+        requestId: string | number;
+        decision: 'approve' | 'deny';
+      }
+    | {
+        type: 'answer_task';
+        sessionId?: number;
+        requestId: string | number;
+        answers: Record<string, string>;
+      };
 };
 
 export type UserInputEvent = {

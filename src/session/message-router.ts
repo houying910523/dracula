@@ -15,6 +15,7 @@ import type {
   UserInputEvent,
 } from './types';
 import { renderSessionList } from '../lark/lark-card-renderer';
+import { taskControlSchema } from '../task/types';
 
 export type BotMessageBinding = {
   sessionId: number;
@@ -59,7 +60,7 @@ export class MessageRouter {
       });
     }
     if (parsed.kind === 'command') {
-      await this.executeCommand(parsed, replyTarget);
+      await this.executeCommand(parsed, replyTarget, payload.seq);
     }
     if (parsed.kind === 'user_input') {
       const routedEvent = this.parseTargetSession(parsed, replyTarget, payload.seq);
@@ -77,7 +78,20 @@ export class MessageRouter {
     }
   }
 
-  private async executeCommand(parsed: CommandEvent, replyTarget: ReplyTarget): Promise<void> {
+  private async executeCommand(
+    parsed: CommandEvent,
+    replyTarget: ReplyTarget,
+    seq: number,
+  ): Promise<void> {
+    if (
+      parsed.command.type === 'stop_task' ||
+      parsed.command.type === 'respond_task' ||
+      parsed.command.type === 'answer_task'
+    ) {
+      this.executeTaskControl(parsed, replyTarget, seq);
+      return;
+    }
+
     if (parsed.command.type === 'create_session') {
       const session: Omit<Session, 'id'> = {
         name: 'unknown',
@@ -272,6 +286,16 @@ export class MessageRouter {
         ...commonPayload,
       };
     }
+    if (parsed.name === 'stop') {
+      return {
+        kind: 'command',
+        command: { type: 'stop_task' },
+        ...commonPayload,
+      };
+    }
+    if (parsed.name === 'answer') {
+      return parseAnswerCommand(parsed.rest, commonPayload);
+    }
     if (parsed.name === 'use') {
       const sessionId = parseSessionId(parsed.rest);
       if (sessionId === undefined) {
@@ -301,20 +325,111 @@ export class MessageRouter {
         kind: 'ignore',
       };
     }
-    return {
-      kind: 'user_input',
-      chatType: 'group',
+    const parsed = parseCommand(message.text);
+    const commonPayload = {
       chatId: message.chatId,
       openId: message.senderOpenId,
       messageId: message.messageId,
+      rootMessageId: message.rootMessageId,
+    };
+    if (parsed?.name === 'stop') {
+      return {
+        kind: 'command',
+        command: { type: 'stop_task' },
+        ...commonPayload,
+      };
+    }
+    if (parsed?.name === 'answer') {
+      return parseAnswerCommand(parsed.rest, commonPayload);
+    }
+    return {
+      kind: 'user_input',
+      chatType: 'group',
       text: message.text,
       parentMessageId: message.parentMessageId,
-      rootMessageId: message.rootMessageId,
+      ...commonPayload,
     };
   }
 
   private parseCardAction(input: LarkInput): ParsedEvent {
     const action = input.actionValue?.action;
+    if (action === 'task_request') {
+      const sessionId = Number(input.actionValue?.sessionId);
+      const requestId = parseRequestId(input.actionValue?.requestId);
+      const decision = input.actionValue?.decision;
+      if (!Number.isInteger(sessionId) || sessionId < 1) {
+        return {
+          kind: 'error',
+          msg: '无效的卡片动作：sessionId 必须是正整数',
+        };
+      }
+      if (requestId === undefined) {
+        return {
+          kind: 'error',
+          msg: '无效的卡片动作：requestId 不能为空',
+        };
+      }
+      if (decision !== 'approve' && decision !== 'deny') {
+        return {
+          kind: 'error',
+          msg: '无效的卡片动作：decision 必须是 approve 或 deny',
+        };
+      }
+      return {
+        kind: 'command',
+        command: {
+          type: 'respond_task',
+          sessionId,
+          requestId,
+          decision,
+        },
+        chatId: input.chatId,
+        openId: input.senderOpenId,
+        messageId: input.messageId,
+      };
+    }
+    if (action === 'task_answer') {
+      const sessionId = Number(input.actionValue?.sessionId);
+      const requestId = parseRequestId(input.actionValue?.requestId);
+      const questionId = input.actionValue?.questionId;
+      const answer = input.actionValue?.answer;
+      if (!Number.isInteger(sessionId) || sessionId < 1) {
+        return {
+          kind: 'error',
+          msg: '无效的卡片动作：sessionId 必须是正整数',
+        };
+      }
+      if (requestId === undefined) {
+        return {
+          kind: 'error',
+          msg: '无效的卡片动作：requestId 不能为空',
+        };
+      }
+      if (typeof questionId !== 'string' || questionId.length === 0) {
+        return {
+          kind: 'error',
+          msg: '无效的卡片动作：questionId 不能为空',
+        };
+      }
+      if (typeof answer !== 'string' || answer.length === 0) {
+        return {
+          kind: 'error',
+          msg: '无效的卡片动作：answer 不能为空',
+        };
+      }
+      return {
+        kind: 'command',
+        command: {
+          type: 'answer_task',
+          sessionId,
+          requestId,
+          answers: { [questionId]: answer },
+        },
+        chatId: input.chatId,
+        openId: input.senderOpenId,
+        messageId: input.messageId,
+      };
+    }
     if (action !== 'sessions') {
       return {
         kind: 'error',
@@ -354,6 +469,91 @@ export class MessageRouter {
       return this.defaultProject();
     }
     return targetProject;
+  }
+
+  private executeTaskControl(parsed: CommandEvent, replyTarget: ReplyTarget, seq: number): void {
+    const session = this.resolveControlSession(parsed);
+    if (session === undefined) {
+      const content =
+        parsed.command.type === 'stop_task' ? '当前会话没有可停止的任务' : '当前会话没有待处理请求';
+      this.dispatcher.dispatch({
+        eventType: EventType['lark.output'],
+        payload: {
+          replyTarget,
+          content,
+        } as OutboxEvent,
+      });
+      return;
+    }
+
+    if (parsed.command.type === 'stop_task') {
+      const control = taskControlSchema.parse({
+        seq,
+        sessionId: session.id,
+        action: 'stop',
+        requestId: null,
+        questionId: null,
+        answer: null,
+        responderId: parsed.openId,
+        sourceMessageId: parsed.messageId,
+      });
+      this.dispatcher.dispatch({
+        eventType: EventType['task.control'],
+        payload: control,
+      });
+      return;
+    }
+
+    if (parsed.command.type === 'respond_task') {
+      const control = taskControlSchema.parse({
+        seq,
+        sessionId: session.id,
+        action: parsed.command.decision,
+        requestId: parsed.command.requestId,
+        questionId: null,
+        answer: null,
+        responderId: parsed.openId,
+        sourceMessageId: parsed.messageId,
+      });
+      this.dispatcher.dispatch({
+        eventType: EventType['task.control'],
+        payload: control,
+      });
+      return;
+    }
+
+    if (parsed.command.type === 'answer_task') {
+      const control = taskControlSchema.parse({
+        seq,
+        sessionId: session.id,
+        action: 'answer',
+        requestId: parsed.command.requestId,
+        questionId: Object.keys(parsed.command.answers)[0] ?? '',
+        answer: parsed.command.answers,
+        responderId: parsed.openId,
+        sourceMessageId: parsed.messageId,
+      });
+      this.dispatcher.dispatch({
+        eventType: EventType['task.control'],
+        payload: control,
+      });
+      return;
+    }
+  }
+
+  private resolveControlSession(parsed: CommandEvent) {
+    if (
+      (parsed.command.type === 'stop_task' ||
+        parsed.command.type === 'respond_task' ||
+        parsed.command.type === 'answer_task') &&
+      parsed.command.sessionId !== undefined
+    ) {
+      return this.sessionManager.getSession(parsed.command.sessionId);
+    }
+    if (parsed.rootMessageId !== undefined) {
+      return this.sessionManager.getGroupCurrentSession(parsed.chatId, parsed.rootMessageId);
+    }
+    return this.sessionManager.getChatCurrentSession(parsed.openId, parsed.chatId);
   }
 }
 
@@ -411,4 +611,70 @@ function parseSessionId(value: string): number | undefined {
     return undefined;
   }
   return Number(value);
+}
+
+function parseAnswerCommand(
+  rest: string,
+  commonPayload: {
+    chatId: string;
+    openId: string;
+    messageId: string;
+    rootMessageId?: string;
+  },
+): ParsedEvent {
+  const trimmed = rest.trim();
+  const parts = trimmed.split(/\s+/);
+  const requestId = parts[0];
+  const single = /^(\S+)\s+(\S+)\s+([\s\S]+)$/.exec(trimmed);
+  if (single && !single[2].includes('=')) {
+    const [, , questionId, answer] = single;
+    return {
+      kind: 'command',
+      command: {
+        type: 'answer_task',
+        requestId: parseRequestId(requestId)!,
+        answers: { [questionId]: answer },
+      },
+      ...commonPayload,
+    };
+  }
+
+  const pairs = parts.slice(1);
+  if (parts.length < 2) {
+    return {
+      kind: 'error',
+      msg: '无效的 /answer：answer 不能为空',
+    };
+  }
+  const answers: Record<string, string> = {};
+  for (const pair of pairs) {
+    const match = /^(\S+?)=(.+)$/.exec(pair);
+    if (!match) {
+      return {
+        kind: 'error',
+        msg: '无效的 /answer：answer 不能为空',
+      };
+    }
+    const [, questionId, answer] = match;
+    answers[questionId] = answer;
+  }
+  return {
+    kind: 'command',
+    command: {
+      type: 'answer_task',
+      requestId: parseRequestId(requestId)!,
+      answers,
+    },
+    ...commonPayload,
+  };
+}
+
+function parseRequestId(value: unknown): string | number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value)) {
+    return value;
+  }
+  if (typeof value !== 'string' || value.length === 0) {
+    return undefined;
+  }
+  return /^\d+$/.test(value) ? Number(value) : value;
 }

@@ -83,6 +83,119 @@ function inputEvent(sessionId: number, messageId: string): XEvent {
   };
 }
 
+function codexRequestEvent(
+  sessionId: number,
+  requestId: string | number,
+  method: string,
+  params: Record<string, unknown> = {},
+): XEvent {
+  const baseParams = validRequestParams(method);
+  return {
+    eventType: EventType['codex.request'],
+    payload: {
+      serverEpoch: 'server-1',
+      params: {
+        threadId: `thread-/tmp/session-${sessionId}`,
+        ...baseParams,
+        ...params,
+      },
+      rpcId: requestId,
+      method,
+    },
+  };
+}
+
+function validRequestParams(method: string): Record<string, unknown> {
+  const base = { turnId: 'turn-1', itemId: 'item-1', startedAtMs: 1 };
+  if (method === 'item/commandExecution/requestApproval') {
+    return { ...base, kind: 'command', environmentId: null };
+  }
+  if (method === 'item/permissions/requestApproval') {
+    return {
+      ...base,
+      environmentId: null,
+      cwd: '/tmp',
+      reason: null,
+      permissions: { network: null, fileSystem: null },
+    };
+  }
+  if (method === 'item/tool/requestUserInput') {
+    return {
+      ...base,
+      questions: [
+        {
+          id: 'question-1',
+          header: '选择',
+          question: '请选择一个选项',
+          isOther: false,
+          isSecret: false,
+          options: [{ label: '选项 A', description: '第一个选项' }],
+        },
+      ],
+      isBlocking: true,
+      autoResolutionMs: null,
+    };
+  }
+  if (method === 'mcpServer/elicitation/request') {
+    return {
+      turnId: null,
+      serverName: 'server',
+      environmentId: null,
+      mode: 'form',
+      _meta: null,
+      message: '请填写表单',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          city: { type: 'string' },
+          unit: { type: 'string' },
+        },
+        required: ['city', 'unit'],
+      },
+    };
+  }
+  return base;
+}
+
+function controlEvent(
+  sessionId: number,
+  action: 'stop' | 'approve' | 'deny' | 'answer',
+  overrides: Record<string, unknown> = {},
+): XEvent {
+  return {
+    eventType: EventType['task.control'],
+    payload: {
+      seq: 10,
+      sessionId,
+      action,
+      requestId: action === 'stop' ? null : 'request-1',
+      questionId: action === 'answer' ? 'question-1' : null,
+      answer: action === 'answer' ? '选项 A' : null,
+      responderId: 'user-1',
+      sourceMessageId: 'message-1',
+      ...overrides,
+    },
+  };
+}
+
+function notificationEvent(
+  sessionId: number,
+  method: string,
+  params: Record<string, unknown>,
+): XEvent {
+  return {
+    eventType: EventType['codex.notification'],
+    payload: {
+      serverEpoch: 'server-1',
+      method,
+      params: {
+        threadId: `thread-/tmp/session-${sessionId}`,
+        ...params,
+      },
+    },
+  };
+}
+
 void test('task manager routes each input to its own session runner', async (t) => {
   const { database, dispatcher, outputs, sessionManager } = fixture(t);
   const first = createSession(sessionManager, 1);
@@ -142,7 +255,7 @@ void test('task manager does not block one session behind another', async (t) =>
       };
     },
   };
-  const { database, dispatcher, sessionManager } = fixture(t, gateway);
+  const { database, dispatcher, manager, sessionManager } = fixture(t, gateway);
   const first = createSession(sessionManager, 1);
   const second = createSession(sessionManager, 2);
 
@@ -162,6 +275,105 @@ void test('task manager does not block one session behind another', async (t) =>
 
   resolveFirstTurn();
   await dispatcher.stop();
+  await manager.stop();
+});
+
+void test('task control does not block the global dispatcher while stop waits in the FIFO', async (t) => {
+  let resolveFirstTurn: () => void = () => {};
+  const deferredFirstTurn = new Promise<void>((resolve) => {
+    resolveFirstTurn = resolve;
+  });
+  const gateway: TaskGateway = {
+    ...fakeGateway(),
+    startTurn: async (threadId) => {
+      if (threadId === 'thread-/tmp/session-1') {
+        await deferredFirstTurn;
+      }
+      return {
+        serverEpoch: 'server-1',
+        threadId,
+        turnId: `turn-${threadId}`,
+      };
+    },
+  };
+  const { database, dispatcher, manager, sessionManager } = fixture(t, gateway);
+  const first = createSession(sessionManager, 1);
+  const second = createSession(sessionManager, 2);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(first.id, 'message-1'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(inputEvent(second.id, 'message-2'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(controlEvent(first.id, 'stop'));
+  dispatcher.dispatch(inputEvent(second.id, 'message-3'));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM task_inputs').get()?.count, 3);
+  assert.equal(
+    database.prepare('SELECT state FROM task_runs WHERE session_id = ?').get(second.id)?.state,
+    'running',
+  );
+
+  resolveFirstTurn();
+  await dispatcher.stop();
+  await manager.stop();
+  assert.equal(
+    database.prepare('SELECT state FROM task_runs WHERE session_id = ?').get(first.id)?.state,
+    'stopped',
+  );
+});
+
+void test('a stop after a failed input does not report the task as stopped', async (t) => {
+  const gateway: TaskGateway = {
+    ...fakeGateway(),
+    startTurn: async () => {
+      throw new Error('turn failed');
+    },
+  };
+  const { database, dispatcher, manager, outputs, sessionManager } = fixture(t, gateway);
+  const session = createSession(sessionManager, 1);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(controlEvent(session.id, 'stop'));
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+  await manager.stop();
+
+  assert.equal(
+    database.prepare('SELECT state FROM task_runs WHERE session_id = ?').get(session.id)?.state,
+    'failed',
+  );
+  assert.ok(outputs.some((output) => output.content === '任务失败：turn failed'));
+  assert.ok(!outputs.some((output) => output.content === '任务已停止'));
+  assert.ok(outputs.some((output) => output.content === '当前会话没有可停止的任务'));
+});
+
+void test('an invalid codex request gives the user visible feedback', async (t) => {
+  const { database, dispatcher, outputs, sessionManager } = fixture(t);
+  const session = createSession(sessionManager, 1);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch({
+    eventType: EventType['codex.request'],
+    payload: {
+      serverEpoch: 'server-1',
+      params: { threadId: `thread-/tmp/session-${session.id}` },
+      rpcId: 'invalid-request',
+      method: 'item/tool/requestUserInput',
+    },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM task_requests').get()?.count, 0);
+  assert.ok(
+    outputs.some((output) => output.content === 'Codex 请求格式无效：item/tool/requestUserInput'),
+  );
 });
 
 void test('task manager splits codex request kinds by method', async (t) => {
@@ -170,24 +382,10 @@ void test('task manager splits codex request kinds by method', async (t) => {
 
   dispatcher.start();
   dispatcher.dispatch(inputEvent(session.id, 'message-1'));
-  dispatcher.dispatch({
-    eventType: EventType['codex.request'],
-    payload: {
-      serverEpoch: 'server-1',
-      params: { threadId: `thread-/tmp/session-1` },
-      rpcId: 'approval-1',
-      method: 'item/fileChange/requestApproval',
-    },
-  });
-  dispatcher.dispatch({
-    eventType: EventType['codex.request'],
-    payload: {
-      serverEpoch: 'server-1',
-      params: { threadId: `thread-/tmp/session-1` },
-      rpcId: 'answer-1',
-      method: 'item/tool/requestUserInput',
-    },
-  });
+  dispatcher.dispatch(
+    codexRequestEvent(session.id, 'approval-1', 'item/fileChange/requestApproval'),
+  );
+  dispatcher.dispatch(codexRequestEvent(session.id, 'answer-1', 'item/tool/requestUserInput'));
   await new Promise((resolve) => setImmediate(resolve));
   await dispatcher.stop();
 
@@ -196,6 +394,327 @@ void test('task manager splits codex request kinds by method', async (t) => {
     .all()
     .map((row) => row.kind);
   assert.deepEqual(kinds, ['answer', 'approval']);
+});
+
+void test('task manager stops only the requested session and expires its requests', async (t) => {
+  const { database, dispatcher, outputs, sessionManager } = fixture(t);
+  const first = createSession(sessionManager, 1);
+  const second = createSession(sessionManager, 2);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(first.id, 'message-1'));
+  dispatcher.dispatch(inputEvent(second.id, 'message-2'));
+  dispatcher.dispatch(codexRequestEvent(first.id, 'request-1', 'item/fileChange/requestApproval'));
+  dispatcher.dispatch(controlEvent(first.id, 'stop'));
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  const runs = database.prepare('SELECT * FROM task_runs ORDER BY session_id').all() as Array<{
+    session_id: number;
+    state: string;
+    thread_id: string | null;
+    turn_id: string | null;
+    result: string | null;
+    error: string | null;
+  }>;
+  assert.equal(runs[0]?.session_id, first.id);
+  assert.equal(runs[0]?.state, 'stopped');
+  assert.equal(runs[0]?.thread_id, `thread-/tmp/session-${first.id}`);
+  assert.equal(runs[0]?.turn_id, `turn-thread-/tmp/session-${first.id}`);
+  assert.equal(runs[0]?.result, null);
+  assert.equal(runs[0]?.error, null);
+  assert.equal(runs[1]?.state, 'running');
+  assert.equal(
+    database.prepare("SELECT state FROM task_requests WHERE request_id = 'request-1'").get()?.state,
+    'expired',
+  );
+  assert.ok(outputs.some((output) => output.content === '任务已停止'));
+});
+
+void test('task manager reports when a session has no stoppable task', async (t) => {
+  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const session = createSession(sessionManager, 1);
+
+  dispatcher.start();
+  dispatcher.dispatch(controlEvent(session.id, 'stop'));
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.ok(outputs.some((output) => output.content === '当前会话没有可停止的任务'));
+});
+
+void test('task manager submits an approval once and rejects duplicates', async (t) => {
+  const responses: unknown[] = [];
+  const gateway: TaskGateway = {
+    ...fakeGateway(),
+    respond: async (_serverEpoch, _requestId, response) => {
+      responses.push(response);
+    },
+  };
+  const { database, dispatcher, outputs, sessionManager } = fixture(t, gateway);
+  const session = createSession(sessionManager, 1);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  dispatcher.dispatch(
+    codexRequestEvent(session.id, 'request-1', 'item/fileChange/requestApproval'),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(controlEvent(session.id, 'approve'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(controlEvent(session.id, 'approve'));
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.deepEqual(responses, [{ decision: 'accept' }]);
+  const request = database
+    .prepare("SELECT * FROM task_requests WHERE request_id = 'request-1'")
+    .get() as { kind: string; state: string; responder_id: string; answer: string | null };
+  assert.equal(request.kind, 'approval');
+  assert.equal(request.state, 'resolved');
+  assert.equal(request.responder_id, 'user-1');
+  assert.equal(request.answer, null);
+  assert.ok(outputs.some((output) => output.content === '审批已提交'));
+  assert.ok(outputs.some((output) => output.content === '请求已处理'));
+});
+
+void test('task manager submits an answer once and rejects duplicates', async (t) => {
+  const responses: unknown[] = [];
+  const gateway: TaskGateway = {
+    ...fakeGateway(),
+    respond: async (_serverEpoch, _requestId, response) => {
+      responses.push(response);
+    },
+  };
+  const { database, dispatcher, outputs, sessionManager } = fixture(t, gateway);
+  const session = createSession(sessionManager, 1);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  dispatcher.dispatch(
+    codexRequestEvent(session.id, 'request-1', 'item/tool/requestUserInput', {
+      questions: [
+        {
+          id: 'question-1',
+          header: '选择',
+          question: '请选择一个选项',
+          isOther: false,
+          isSecret: false,
+          options: [{ label: '选项 A', description: '第一个选项' }],
+        },
+      ],
+    }),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(controlEvent(session.id, 'answer'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(controlEvent(session.id, 'answer'));
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.deepEqual(responses, [
+    {
+      answers: {
+        'question-1': {
+          answers: ['选项 A'],
+        },
+      },
+    },
+  ]);
+  const request = database
+    .prepare("SELECT * FROM task_requests WHERE request_id = 'request-1'")
+    .get() as { kind: string; state: string; responder_id: string; answer: string };
+  assert.equal(request.kind, 'answer');
+  assert.equal(request.state, 'resolved');
+  assert.equal(request.responder_id, 'user-1');
+  assert.equal(request.answer, '选项 A');
+  assert.ok(outputs.some((output) => output.content === '答案已提交'));
+  assert.ok(outputs.some((output) => output.content === '请求已处理'));
+});
+
+void test('task manager forwards readable notification bodies', async (t) => {
+  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const session = createSession(sessionManager, 1);
+  const notifications: Array<[string, Record<string, unknown>]> = [
+    [
+      'item/completed',
+      {
+        turnId: 'turn-1',
+        item: {
+          type: 'agentMessage',
+          id: 'item-1',
+          text: '任务结果正文',
+        },
+      },
+    ],
+    [
+      'item/completed',
+      {
+        turnId: 'turn-1',
+        item: {
+          type: 'plan',
+          id: 'item-2',
+          text: '计划正文',
+        },
+      },
+    ],
+    [
+      'item/completed',
+      {
+        turnId: 'turn-1',
+        item: {
+          type: 'reasoning',
+          id: 'item-3',
+          summary: ['推理摘要'],
+          content: [],
+        },
+      },
+    ],
+    [
+      'item/completed',
+      {
+        turnId: 'turn-1',
+        item: {
+          type: 'commandExecution',
+          id: 'item-4',
+          command: 'npm test',
+          status: 'completed',
+          aggregatedOutput: 'all tests passed',
+        },
+      },
+    ],
+    [
+      'item/completed',
+      {
+        turnId: 'turn-1',
+        item: {
+          type: 'fileChange',
+          id: 'item-5',
+          changes: [{ path: 'src/index.ts', kind: 'modify', diff: '' }],
+          status: 'completed',
+        },
+      },
+    ],
+    [
+      'turn/plan/updated',
+      {
+        turnId: 'turn-1',
+        explanation: '计划说明',
+        plan: [{ step: '实现功能', status: 'in_progress' }],
+      },
+    ],
+    [
+      'error',
+      {
+        turnId: 'turn-1',
+        error: { message: '服务暂时不可用' },
+        willRetry: true,
+      },
+    ],
+  ];
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const [method, params] of notifications) {
+    dispatcher.dispatch(notificationEvent(session.id, method, params));
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  const rendered = JSON.stringify(outputs);
+  for (const expected of [
+    '任务结果正文',
+    '计划正文',
+    '推理摘要',
+    'npm test',
+    'all tests passed',
+    'src/index.ts',
+    '计划说明',
+    '实现功能',
+    '服务暂时不可用',
+  ]) {
+    assert.ok(rendered.includes(expected), `notification body missing: ${expected}`);
+  }
+});
+
+void test('task manager sends a placeholder for empty notification bodies', async (t) => {
+  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const session = createSession(sessionManager, 1);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(
+    notificationEvent(session.id, 'item/completed', {
+      turnId: 'turn-1',
+      item: { type: 'contextCompaction', id: 'item-1' },
+    }),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.ok(JSON.stringify(outputs).includes('暂无可展示正文'));
+});
+
+void test('task manager reports invalid notification payloads without stopping other sessions', async (t) => {
+  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const first = createSession(sessionManager, 1);
+  const second = createSession(sessionManager, 2);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(first.id, 'message-1'));
+  dispatcher.dispatch(inputEvent(second.id, 'message-2'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(notificationEvent(first.id, 'item/completed', { turnId: 'turn-1' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.ok(JSON.stringify(outputs).includes('通知格式无效：item/completed'));
+  assert.equal(dispatcher.getLastError(), undefined);
+});
+
+void test('task manager maps every supported request method to an operable card', async (t) => {
+  const { database, dispatcher, outputs, sessionManager } = fixture(t);
+  const session = createSession(sessionManager, 1);
+  const methods: Array<[string, string, 'approval' | 'answer']> = [
+    ['item/commandExecution/requestApproval', 'request-command', 'approval'],
+    ['item/fileChange/requestApproval', 'request-file', 'approval'],
+    ['item/permissions/requestApproval', 'request-permissions', 'approval'],
+    ['item/tool/requestUserInput', 'request-user-input', 'answer'],
+    ['mcpServer/elicitation/request', 'request-elicitation', 'answer'],
+  ];
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const [method, requestId] of methods) {
+    dispatcher.dispatch(codexRequestEvent(session.id, requestId, method));
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM task_requests').get()?.count, 5);
+  assert.deepEqual(
+    database
+      .prepare('SELECT request_id, kind FROM task_requests ORDER BY request_id')
+      .all()
+      .map((row) => ({
+        request_id: (row as { request_id: string }).request_id,
+        kind: (row as { kind: 'approval' | 'answer' }).kind,
+      })),
+    [
+      { request_id: 'request-command', kind: 'approval' },
+      { request_id: 'request-elicitation', kind: 'answer' },
+      { request_id: 'request-file', kind: 'approval' },
+      { request_id: 'request-permissions', kind: 'approval' },
+      { request_id: 'request-user-input', kind: 'answer' },
+    ],
+  );
+  const cards = JSON.stringify(outputs);
+  for (const [method, requestId] of methods) {
+    assert.ok(cards.includes(requestId), `request card missing: ${method}`);
+  }
 });
 
 void test('task manager forwards codex notification and request to lark', async (t) => {
@@ -208,17 +727,9 @@ void test('task manager forwards codex notification and request to lark', async 
   await dispatcher.stop();
 
   dispatcher.start();
-  dispatcher.dispatch({
-    eventType: EventType['codex.request'],
-    payload: {
-      serverEpoch: 'server-1',
-      params: {
-        threadId: `thread-/tmp/session-1`,
-      },
-      rpcId: 'request-1',
-      method: 'item/fileChange/requestApproval',
-    },
-  });
+  dispatcher.dispatch(
+    codexRequestEvent(session.id, 'request-1', 'item/fileChange/requestApproval'),
+  );
   dispatcher.dispatch({
     eventType: EventType['codex.notification'],
     payload: {
@@ -238,8 +749,9 @@ void test('task manager forwards codex notification and request to lark', async 
   await dispatcher.stop();
 
   const contents = outputs.map((output) => output.content ?? '');
-  assert.ok(contents.some((content) => content.includes('任务结果')));
-  assert.ok(contents.some((content) => content.includes('item/fileChange/requestApproval')));
+  const cards = outputs.map((output) => output.card).filter((card) => card !== undefined);
+  assert.ok(contents.some((content) => content.includes('任务已完成')));
+  assert.ok(cards.some((card) => JSON.stringify(card).includes('request-1')));
 });
 
 void test('task manager ignores a codex request after the run is terminal', async (t) => {
@@ -263,15 +775,9 @@ void test('task manager ignores a codex request after the run is terminal', asyn
   await dispatcher.stop();
 
   dispatcher.start();
-  dispatcher.dispatch({
-    eventType: EventType['codex.request'],
-    payload: {
-      serverEpoch: 'server-1',
-      params: { threadId: `thread-/tmp/session-1` },
-      rpcId: 'request-late',
-      method: 'item/fileChange/requestApproval',
-    },
-  });
+  dispatcher.dispatch(
+    codexRequestEvent(session.id, 'request-late', 'item/fileChange/requestApproval'),
+  );
   await new Promise((resolve) => setImmediate(resolve));
   await dispatcher.stop();
 
@@ -439,15 +945,9 @@ void test('task manager marks a request resolved after the runner responds', asy
 
   dispatcher.start();
   dispatcher.dispatch(inputEvent(session.id, 'message-1'));
-  dispatcher.dispatch({
-    eventType: EventType['codex.request'],
-    payload: {
-      serverEpoch: 'server-1',
-      params: { threadId: `thread-/tmp/session-1` },
-      rpcId: 'request-1',
-      method: 'item/fileChange/requestApproval',
-    },
-  });
+  dispatcher.dispatch(
+    codexRequestEvent(session.id, 'request-1', 'item/fileChange/requestApproval'),
+  );
   await new Promise((resolve) => setImmediate(resolve));
   await dispatcher.stop();
 
@@ -473,15 +973,9 @@ void test('task manager marks unresolved requests expired when the turn complete
 
   dispatcher.start();
   dispatcher.dispatch(inputEvent(session.id, 'message-1'));
-  dispatcher.dispatch({
-    eventType: EventType['codex.request'],
-    payload: {
-      serverEpoch: 'server-1',
-      params: { threadId: `thread-/tmp/session-1` },
-      rpcId: 'request-1',
-      method: 'item/fileChange/requestApproval',
-    },
-  });
+  dispatcher.dispatch(
+    codexRequestEvent(session.id, 'request-1', 'item/fileChange/requestApproval'),
+  );
   dispatcher.dispatch({
     eventType: EventType['codex.notification'],
     payload: {
@@ -508,15 +1002,7 @@ void test('task manager stores numeric request ids only at the persistence bound
 
   dispatcher.start();
   dispatcher.dispatch(inputEvent(session.id, 'message-1'));
-  dispatcher.dispatch({
-    eventType: EventType['codex.request'],
-    payload: {
-      serverEpoch: 'server-1',
-      params: { threadId: `thread-/tmp/session-1` },
-      rpcId: 123,
-      method: 'item/fileChange/requestApproval',
-    },
-  });
+  dispatcher.dispatch(codexRequestEvent(session.id, 123, 'item/fileChange/requestApproval'));
   await new Promise((resolve) => setImmediate(resolve));
   await dispatcher.stop();
 

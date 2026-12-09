@@ -2,6 +2,8 @@ node_modules/
 .idea/
 .data/
 .env
+.env*
+*.log
 .openidea/
 .vibetree/
 

@@ -16,8 +16,7 @@ type TaskRunnerEvent =
   | {
       kind: 'answer';
       requestId: RpcId;
-      questionId: string;
-      text: string;
+      answers: Record<string, string>;
       responderId: string | null;
     }
   | { kind: 'notification'; method: string; params: unknown }
@@ -36,6 +35,7 @@ export class TaskRunner {
   private threadId?: string;
   private turnId?: string;
   private serverEpoch?: string;
+  private stopResult = false;
   private readonly requests = new Map<RpcId, { method: string; params: unknown }>();
 
   constructor(
@@ -49,8 +49,9 @@ export class TaskRunner {
     await this.enqueue({ kind: 'input', input, runId });
   }
 
-  async stop(): Promise<void> {
+  async stop(): Promise<boolean> {
     await this.enqueue({ kind: 'stop' });
+    return this.stopResult;
   }
 
   async approve(requestId: RpcId, responderId: string | null = null): Promise<void> {
@@ -63,11 +64,10 @@ export class TaskRunner {
 
   async answer(
     requestId: RpcId,
-    questionId: string,
-    text: string,
+    answers: Record<string, string>,
     responderId: string | null = null,
   ): Promise<void> {
-    await this.enqueue({ kind: 'answer', requestId, questionId, text, responderId });
+    await this.enqueue({ kind: 'answer', requestId, answers, responderId });
   }
 
   async handleNotification(method: string, params: unknown): Promise<void> {
@@ -76,6 +76,10 @@ export class TaskRunner {
 
   async handleRequest(requestId: RpcId, method: string, params: unknown): Promise<void> {
     await this.enqueue({ kind: 'request', requestId, method, params });
+  }
+
+  hasRequest(requestId: RpcId): boolean {
+    return this.requests.has(requestId);
   }
 
   private async enqueue(event: TaskRunnerEvent): Promise<void> {
@@ -112,7 +116,7 @@ export class TaskRunner {
         await this.handleInput(event.input, event.runId);
         return;
       case 'stop':
-        await this.handleStop();
+        this.stopResult = await this.handleStop();
         return;
       case 'approve':
         await this.handleApproval(event.requestId, true, event.responderId);
@@ -121,7 +125,7 @@ export class TaskRunner {
         await this.handleApproval(event.requestId, false, event.responderId);
         return;
       case 'answer':
-        await this.handleAnswer(event.requestId, event.questionId, event.text, event.responderId);
+        await this.handleAnswer(event.requestId, event.answers, event.responderId);
         return;
       case 'notification':
         this.handleNotificationEvent(event.method, event.params);
@@ -206,15 +210,15 @@ export class TaskRunner {
     });
   }
 
-  private async handleStop(): Promise<void> {
+  private async handleStop(): Promise<boolean> {
     if (this.state === 'queued') {
       this.state = 'stopped';
       this.notifyState();
-      return;
+      return true;
     }
 
     if (this.state !== 'running' || this.threadId === undefined || this.turnId === undefined) {
-      return;
+      return false;
     }
 
     this.state = 'stopping';
@@ -223,6 +227,7 @@ export class TaskRunner {
     this.state = 'stopped';
     this.expireRequests();
     this.notifyState();
+    return true;
   }
 
   private async handleApproval(
@@ -253,8 +258,7 @@ export class TaskRunner {
 
   private async handleAnswer(
     requestId: RpcId,
-    questionId: string,
-    text: string,
+    answers: Record<string, string>,
     responderId: string | null,
   ): Promise<void> {
     if (this.isTerminal()) {
@@ -264,7 +268,7 @@ export class TaskRunner {
     if (this.serverEpoch === undefined || request === undefined) {
       return;
     }
-    const response = answerResponseFor(request, questionId, text);
+    const response = answerResponseFor(request, answers);
     await this.gateway.respond(this.serverEpoch, requestId, response);
     this.requests.delete(requestId);
     this.observer.onRequestResolved({
@@ -272,7 +276,7 @@ export class TaskRunner {
       runId: this.runId,
       requestId,
       responderId,
-      answer: text,
+      answer: answersText(answers),
     });
     this.state = 'running';
     this.notifyState();
@@ -367,24 +371,26 @@ function approvalResponseFor(
 
 function answerResponseFor(
   request: { method: string; params: unknown },
-  questionId: string,
-  text: string,
+  answers: Record<string, string>,
 ): unknown {
   if (request.method === 'mcpServer/elicitation/request') {
     return {
       action: 'accept',
-      content: { [questionId]: text },
+      content: answers,
       _meta: isRecord(request.params) ? (request.params._meta ?? null) : null,
     };
   }
 
   return {
-    answers: {
-      [questionId]: {
-        answers: [text],
-      },
-    },
+    answers: Object.fromEntries(
+      Object.entries(answers).map(([questionId, text]) => [questionId, { answers: [text] }]),
+    ),
   };
+}
+
+function answersText(answers: Record<string, string>): string {
+  const entries = Object.entries(answers);
+  return entries.length === 1 ? (entries[0]?.[1] ?? '') : JSON.stringify(answers);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -9,6 +9,7 @@ export enum EventType {
   'appServer.exited',
   'codex.notification',
   'codex.request',
+  'task.control',
   'task.output',
 
   'lark.output',

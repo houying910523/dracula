@@ -1,4 +1,42 @@
 import type { RpcId, ThreadReference, TurnInput, TurnReference } from '../codex/types';
+import { z } from 'zod';
+
+export const taskControlSchema = z
+  .object({
+    seq: z.number().int().positive(),
+    sessionId: z.number().int().positive(),
+    action: z.enum(['stop', 'approve', 'deny', 'answer']),
+    requestId: z.union([z.string().min(1), z.number().int()]).nullable(),
+    questionId: z.string().min(1).nullable(),
+    answer: z.union([z.string().min(1), z.record(z.string().min(1), z.string().min(1))]).nullable(),
+    responderId: z.string().min(1),
+    sourceMessageId: z.string().min(1),
+  })
+  .superRefine((value, ctx) => {
+    if (value.action === 'stop') {
+      return;
+    }
+    if (value.requestId === null) {
+      ctx.addIssue({ code: 'custom', message: 'requestId is required' });
+    }
+    if (value.action !== 'answer') {
+      return;
+    }
+    if (value.questionId === null) {
+      ctx.addIssue({ code: 'custom', message: 'questionId is required' });
+    }
+    if (value.answer === null) {
+      ctx.addIssue({ code: 'custom', message: 'answer is required' });
+    }
+  });
+
+export type TaskControl = z.infer<typeof taskControlSchema>;
+
+export type CodexNotificationView = {
+  method: string;
+  title: string;
+  body: string;
+};
 
 export type TaskState = 'queued' | 'running' | 'stopping' | 'completed' | 'failed' | 'stopped';
 
