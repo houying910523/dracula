@@ -10,7 +10,7 @@ import { MessageRouter } from '../session/message-router';
 import { SessionManager } from '../session/session-manager';
 import * as renderer from './lark-card-renderer';
 import { createReplyTarget, LarkTransport, normalizeLarkMessage } from './lark';
-import type { LarkMessageEvent, ReplyTarget } from './types';
+import type { LarkMessageEvent } from './types';
 
 const config: Config = {
   defaultWorkspace: '/tmp',
