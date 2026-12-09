@@ -66,6 +66,7 @@ export class LarkTransport {
     await this.wsClient.start({ eventDispatcher });
 
     this.dispatcher.handle(EventType['lark.output'], (event) => this.onOutputEvent(event));
+    this.dispatcher.handle(EventType['task.output'], (event) => this.onOutputEvent(event));
   }
 
   async stop(): Promise<void> {

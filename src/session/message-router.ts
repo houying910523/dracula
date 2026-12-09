@@ -221,7 +221,7 @@ export class MessageRouter {
     } else if (input.chatType === 'group') {
       return this.parseGroup(input);
     } else {
-      console.error(input);
+      this.logger.error(input, 'unsupported chatType');
       throw new Error('unsupported chatType ' + input.chatType);
     }
   }

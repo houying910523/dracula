@@ -31,8 +31,6 @@ export class App {
     const store = new Store(this.database, randomUUID());
 
     const sessionManager = new SessionManager(store);
-    this.taskManager = new TaskManager(this.eventDispatcher, sessionManager);
-    this.messageRouter = new MessageRouter(config, store, this.eventDispatcher, sessionManager);
 
     // 初始化codex app-server
     this.codexAppServer = new CodexAppServer(config);
@@ -40,6 +38,14 @@ export class App {
       () => this.codexAppServer.endpoint(),
       (event) => this.eventDispatcher.dispatch(event),
     );
+
+    this.taskManager = new TaskManager(
+      this.eventDispatcher,
+      sessionManager,
+      store,
+      this.codexRpcEngine,
+    );
+    this.messageRouter = new MessageRouter(config, store, this.eventDispatcher, sessionManager);
 
     // 初始化lark连接
     this.larkTransport = new LarkTransport(config, store, this.eventDispatcher, larkCardRenderer);
@@ -59,6 +65,7 @@ export class App {
 
   async stop(): Promise<void> {
     try {
+      await this.taskManager.stop();
       await this.larkTransport.stop();
       await this.eventDispatcher.stop();
       await this.codexRpcEngine.disconnect();

@@ -4,7 +4,7 @@
   "projects": [
     {
       "name": "dracula",
-      "workspace": "/Users/bytedance/git/self/dracula-feat/event-dispatcher"
+      "workspace": "/Users/bytedance/git/self/dracula"
     }
   ],
   "codexTransport": "websocket"

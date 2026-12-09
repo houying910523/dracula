@@ -89,5 +89,51 @@ CREATE UNIQUE INDEX IF NOT EXISTS sessions_chat_message
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_group_root
   ON sessions(chat_id, message_id) WHERE kind = 'group';
 
-PRAGMA user_version = 1;
+CREATE TABLE IF NOT EXISTS task_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sessions(id),
+  workspace_path TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'stopping', 'completed', 'failed', 'stopped')),
+  queue_seq INTEGER NOT NULL,
+  thread_id TEXT,
+  turn_id TEXT,
+  result TEXT,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS task_runs_session_open
+  ON task_runs(session_id)
+  WHERE state IN ('queued', 'running', 'stopping');
+
+DROP INDEX IF EXISTS task_runs_workspace_owner;
+
+CREATE TABLE IF NOT EXISTS task_inputs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES task_runs(id),
+  message_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('initial', 'supplement')),
+  received_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (message_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS task_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES task_runs(id),
+  request_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('approval', 'answer')),
+  state TEXT NOT NULL CHECK (state IN ('pending', 'responding', 'resolved', 'expired', 'failed')),
+  payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+  responder_id TEXT,
+  answer TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (request_id)
+) STRICT;
+
+PRAGMA user_version = 2;
 `;

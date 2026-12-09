@@ -6,3 +6,6 @@ node_modules/
 .vibetree/
 
 dist/
+.github/
+.agents/
+.specify/

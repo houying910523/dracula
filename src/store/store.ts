@@ -6,6 +6,8 @@ import { ControlEventsStore } from './control-events-store';
 import { InboxStore } from './inbox-store';
 import { storeSchemaSql } from './schema';
 import { SessionStore } from './session-store';
+import { TaskStore } from './task-store';
+import type { PersistedTaskInput, TaskInput, TaskRequest, TaskRun } from '../task/types';
 
 // 事务句柄只传递给 Store 的 SQL 操作；业务方法不另开嵌套事务。
 export type Transaction = DatabaseSync;
@@ -30,6 +32,7 @@ export class Store {
   private readonly controlEvents: ControlEventsStore;
   private readonly inbox: InboxStore;
   private readonly sessions: SessionStore;
+  private readonly tasks: TaskStore;
 
   constructor(
     private readonly database: DatabaseSync,
@@ -39,6 +42,7 @@ export class Store {
     this.controlEvents = new ControlEventsStore(database, processEpoch);
     this.inbox = new InboxStore(database);
     this.sessions = new SessionStore(database);
+    this.tasks = new TaskStore(database);
   }
 
   transaction<T>(fn: (tx: Transaction) => T): T {
@@ -106,5 +110,55 @@ export class Store {
 
   getLatestGroupSession(chatId: string, messageId: string): Session | undefined {
     return this.sessions.getLatestGroupSession(chatId, messageId);
+  }
+
+  createTaskRun(input: {
+    sessionId: number;
+    workspacePath: string;
+    queueSeq: number;
+    now: number;
+  }): TaskRun {
+    return this.tasks.createTaskRun(input);
+  }
+
+  getActiveTaskRun(sessionId: number): TaskRun | undefined {
+    return this.tasks.getActiveTaskRun(sessionId);
+  }
+
+  updateTaskRun(
+    runId: number,
+    changes: Partial<Pick<TaskRun, 'state' | 'threadId' | 'turnId' | 'result' | 'error'>>,
+    now: number,
+  ): void {
+    this.tasks.updateTaskRun(runId, changes, now);
+  }
+
+  appendTaskInput(input: {
+    runId: number;
+    taskInput: TaskInput;
+    role: PersistedTaskInput['role'];
+    now: number;
+  }): PersistedTaskInput {
+    return this.tasks.appendTaskInput(input);
+  }
+
+  appendTaskRequest(input: {
+    runId: number;
+    requestId: string;
+    kind: TaskRequest['kind'];
+    payload: unknown;
+    now: number;
+  }): TaskRequest {
+    return this.tasks.appendTaskRequest(input);
+  }
+
+  updateTaskRequest(
+    requestId: string,
+    state: TaskRequest['state'],
+    responderId: string | null,
+    answer: string | null,
+    now: number,
+  ): void {
+    this.tasks.updateTaskRequest(requestId, state, responderId, answer, now);
   }
 }
