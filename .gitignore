@@ -11,4 +11,4 @@ dist/
 .github/
 .agents/
 .specify/
-config.json
+./config.json
