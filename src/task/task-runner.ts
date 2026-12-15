@@ -187,7 +187,7 @@ export class TaskRunner {
         sessionId: this.sessionId,
         runId: this.runId,
         method: 'turn/start',
-        params: turn,
+        params: { ...turn, messageId: input.messageId },
       });
       return;
     }
@@ -206,7 +206,7 @@ export class TaskRunner {
       sessionId: this.sessionId,
       runId: this.runId,
       method: 'turn/steer',
-      params: turn,
+      params: { ...turn, messageId: input.messageId },
     });
   }
 
@@ -249,6 +249,7 @@ export class TaskRunner {
       sessionId: this.sessionId,
       runId: this.runId,
       requestId,
+      decision: approved ? 'approve' : 'deny',
       responderId,
       answer: null,
     });
@@ -275,6 +276,7 @@ export class TaskRunner {
       sessionId: this.sessionId,
       runId: this.runId,
       requestId,
+      decision: 'answer',
       responderId,
       answer: answersText(answers),
     });

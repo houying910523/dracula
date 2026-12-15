@@ -123,6 +123,7 @@ export interface TaskRunnerObserver {
     sessionId: number;
     runId: number;
     requestId: RpcId;
+    decision: 'approve' | 'deny' | 'answer';
     responderId: string | null;
     answer: string | null;
   }): void;

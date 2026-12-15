@@ -177,7 +177,7 @@ const notificationParamsSchema = z
       .optional(),
     explanation: z.string().nullable().optional(),
     plan: z.array(z.looseObject({})).optional(),
-    status: z.string().optional(),
+    status: z.looseObject({ type: z.string().optional() }).optional(),
     requestId: requestIdSchema.optional(),
     error: z.object({ message: z.string() }).optional(),
     willRetry: z.boolean().optional(),

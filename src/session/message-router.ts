@@ -1,4 +1,4 @@
-import type { InboxEvent, LarkInput, OutboxEvent } from '../lark/types';
+import type { InboxEvent, LarkInput, OutboxEvent, ReplyTarget } from '../lark/types';
 import type { Store } from '../store/store';
 import type { EventDispatcher } from '../event/event-dispatcher';
 import { EventType, type XEvent } from '../event/types';
@@ -8,7 +8,6 @@ import type { Config, Project } from '../config';
 import type {
   CommandEvent,
   ParsedEvent,
-  ReplyTarget,
   RoutedEvent,
   Session,
   SessionSummary,
@@ -67,6 +66,10 @@ export class MessageRouter {
       if (!routedEvent) {
         return;
       }
+      this.dispatcher.dispatch({
+        eventType: EventType['lark.reaction'],
+        payload: { messageId: inboxMessage.messageId, add: 'Get' },
+      });
       this.logger.info(
         { inputSeq: routedEvent.seq, sessionId: routedEvent.sessionId },
         'user input event routed',
@@ -405,13 +408,12 @@ export class MessageRouter {
           msg: '无效的卡片动作：requestId 不能为空',
         };
       }
-      if (typeof questionId !== 'string' || questionId.length === 0) {
-        return {
-          kind: 'error',
-          msg: '无效的卡片动作：questionId 不能为空',
-        };
-      }
-      if (typeof answer !== 'string' || answer.length === 0) {
+      const singleAnswer =
+        typeof questionId === 'string' && typeof answer === 'string'
+          ? { [questionId]: answer }
+          : undefined;
+      const answers = singleAnswer ?? formAnswers(input.actionValue ?? {});
+      if (Object.keys(answers).length === 0) {
         return {
           kind: 'error',
           msg: '无效的卡片动作：answer 不能为空',
@@ -423,7 +425,7 @@ export class MessageRouter {
           type: 'answer_task',
           sessionId,
           requestId,
-          answers: { [questionId]: answer },
+          answers,
         },
         chatId: input.chatId,
         openId: input.senderOpenId,
@@ -677,4 +679,21 @@ function parseRequestId(value: unknown): string | number | undefined {
     return undefined;
   }
   return /^\d+$/.test(value) ? Number(value) : value;
+}
+
+/** Card 2.0 form submit merges every input (keyed by question id) into the action value. */
+function formAnswers(value: Record<string, unknown>): Record<string, string> {
+  const answers: Record<string, string> = {};
+  for (const [key, answer] of Object.entries(value)) {
+    if (
+      key !== 'action' &&
+      key !== 'sessionId' &&
+      key !== 'requestId' &&
+      typeof answer === 'string' &&
+      answer.length > 0
+    ) {
+      answers[key] = answer;
+    }
+  }
+  return answers;
 }

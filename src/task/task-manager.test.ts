@@ -20,8 +20,12 @@ function fixture(t: TestContext, gateway: TaskGateway = fakeGateway()) {
   dispatcher.handle(EventType['task.output'], (event) => {
     outputs.push(event.payload as OutboxEvent);
   });
+  const patches: Array<{ cardKey: string; card: { header: { title: { content: string } } } }> = [];
+  dispatcher.handle(EventType['lark.card.patch'], (event) => {
+    patches.push(event.payload as (typeof patches)[number]);
+  });
   const manager = new TaskManager(dispatcher, sessionManager, store, gateway);
-  return { database, dispatcher, gateway, manager, outputs, sessionManager, store };
+  return { database, dispatcher, gateway, manager, outputs, patches, sessionManager, store };
 }
 
 function fakeGateway(): TaskGateway {
@@ -216,7 +220,11 @@ void test('task manager routes each input to its own session runner', async (t) 
       .map((row) => row.session_id),
     [first.id, second.id],
   );
-  assert.ok(outputs.length >= 4);
+  assert.deepEqual(
+    outputs.map((output) => output.cardKey),
+    [`progress:${first.id}`, `progress:${second.id}`],
+  );
+  assert.ok(outputs.every((output) => output.card?.header.title.content === '任务进行中'));
 });
 
 void test('task manager allows two sessions to share one workspace', async (t) => {
@@ -533,7 +541,7 @@ void test('task manager submits an answer once and rejects duplicates', async (t
 });
 
 void test('task manager forwards readable notification bodies', async (t) => {
-  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const { dispatcher, outputs, patches, sessionManager } = fixture(t);
   const session = createSession(sessionManager, 1);
   const notifications: Array<[string, Record<string, unknown>]> = [
     [
@@ -622,7 +630,11 @@ void test('task manager forwards readable notification bodies', async (t) => {
   await new Promise((resolve) => setImmediate(resolve));
   await dispatcher.stop();
 
-  const rendered = JSON.stringify(outputs);
+  // turn/start opened the progress card; every notification patches it in place.
+  assert.equal(outputs.length, 1);
+  assert.equal(patches.length, notifications.length);
+  assert.ok(patches.every((patch) => patch.cardKey === `progress:${session.id}`));
+  const rendered = JSON.stringify([outputs, patches]);
   for (const expected of [
     '任务结果正文',
     '计划正文',
@@ -639,7 +651,7 @@ void test('task manager forwards readable notification bodies', async (t) => {
 });
 
 void test('task manager sends a placeholder for empty notification bodies', async (t) => {
-  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const { dispatcher, patches, sessionManager } = fixture(t);
   const session = createSession(sessionManager, 1);
 
   dispatcher.start();
@@ -654,11 +666,11 @@ void test('task manager sends a placeholder for empty notification bodies', asyn
   await new Promise((resolve) => setImmediate(resolve));
   await dispatcher.stop();
 
-  assert.ok(JSON.stringify(outputs).includes('暂无可展示正文'));
+  assert.ok(JSON.stringify(patches).includes('contextCompaction 已完成。'));
 });
 
 void test('task manager reports invalid notification payloads without stopping other sessions', async (t) => {
-  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const { dispatcher, patches, sessionManager } = fixture(t);
   const first = createSession(sessionManager, 1);
   const second = createSession(sessionManager, 2);
 
@@ -670,8 +682,110 @@ void test('task manager reports invalid notification payloads without stopping o
   await new Promise((resolve) => setImmediate(resolve));
   await dispatcher.stop();
 
-  assert.ok(JSON.stringify(outputs).includes('通知格式无效：item/completed'));
+  assert.ok(JSON.stringify(patches).includes('通知格式无效：item/completed'));
   assert.equal(dispatcher.getLastError(), undefined);
+});
+
+void test('task manager swaps reactions from received to typing to done', async (t) => {
+  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const session = createSession(sessionManager, 1);
+  const reactions: unknown[] = [];
+  dispatcher.handle(EventType['lark.reaction'], (event) => {
+    reactions.push(event.payload);
+  });
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(
+    notificationEvent(session.id, 'turn/completed', {
+      turnId: 'turn-1',
+      turn: { id: 'turn-1', status: 'completed', error: null },
+    }),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.deepEqual(reactions, [
+    { messageId: 'message-1', remove: 'Get', add: 'Typing' },
+    { messageId: 'message-1', remove: 'Typing', add: 'DONE' },
+  ]);
+  assert.ok(!JSON.stringify(outputs).includes('通知格式无效：turn/start'));
+});
+
+void test('task manager freezes the request card in place once it is resolved', async (t) => {
+  const { dispatcher, manager, outputs, patches, sessionManager } = fixture(t);
+  const session = createSession(sessionManager, 1);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  dispatcher.dispatch(
+    codexRequestEvent(session.id, 'request-1', 'item/fileChange/requestApproval'),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  manager.onRequestResolved({
+    sessionId: session.id,
+    runId: 1,
+    requestId: 'request-1',
+    decision: 'deny',
+    responderId: 'user-1',
+    answer: null,
+  });
+  manager.onRequestExpired({ sessionId: session.id, runId: 1, requestId: 'request-1' });
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.equal(outputs.filter((output) => output.cardKey === 'request:1:request-1').length, 1);
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0]?.cardKey, 'request:1:request-1');
+  assert.equal(patches[0]?.card.header.title.content, 'Codex 文件变更审批');
+  assert.ok(JSON.stringify(patches[0]).includes('<at id=user-1></at> 拒绝'));
+  assert.ok(!JSON.stringify(patches[0]).includes('"tag":"button"'));
+});
+
+void test('task manager lets only the turn actor approve a request', async (t) => {
+  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const session = createSession(sessionManager, 1);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  dispatcher.dispatch(
+    codexRequestEvent(session.id, 'request-1', 'item/fileChange/requestApproval'),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch({
+    eventType: EventType['task.control'],
+    payload: {
+      seq: 1,
+      sessionId: session.id,
+      action: 'approve',
+      requestId: 'request-1',
+      questionId: null,
+      answer: null,
+      responderId: 'someone-else',
+      sourceMessageId: 'card-message-1',
+    },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.ok(outputs.some((output) => output.content === '仅发起本轮对话的成员可以处理该请求'));
+});
+
+void test('task manager keeps the progress card open when a turn is steered', async (t) => {
+  const { dispatcher, outputs, patches, sessionManager } = fixture(t);
+  const session = createSession(sessionManager, 1);
+
+  dispatcher.start();
+  dispatcher.dispatch(inputEvent(session.id, 'message-1'));
+  await new Promise((resolve) => setImmediate(resolve));
+  dispatcher.dispatch(inputEvent(session.id, 'message-2'));
+  await new Promise((resolve) => setImmediate(resolve));
+  await dispatcher.stop();
+
+  assert.equal(outputs.length, 1);
+  assert.equal(patches.length, 1);
+  assert.ok(JSON.stringify(patches[0]).includes('追加输入'));
 });
 
 void test('task manager maps every supported request method to an operable card', async (t) => {
@@ -718,7 +832,7 @@ void test('task manager maps every supported request method to an operable card'
 });
 
 void test('task manager forwards codex notification and request to lark', async (t) => {
-  const { dispatcher, outputs, sessionManager } = fixture(t);
+  const { dispatcher, outputs, patches, sessionManager } = fixture(t);
   const session = createSession(sessionManager, 1);
 
   dispatcher.start();
@@ -748,10 +862,15 @@ void test('task manager forwards codex notification and request to lark', async 
   await new Promise((resolve) => setImmediate(resolve));
   await dispatcher.stop();
 
-  const contents = outputs.map((output) => output.content ?? '');
   const cards = outputs.map((output) => output.card).filter((card) => card !== undefined);
-  assert.ok(contents.some((content) => content.includes('任务已完成')));
   assert.ok(cards.some((card) => JSON.stringify(card).includes('request-1')));
+  assert.ok(
+    patches.some(
+      (patch) =>
+        patch.cardKey === `progress:${session.id}` &&
+        patch.card.header.title.content === '任务完成',
+    ),
+  );
 });
 
 void test('task manager ignores a codex request after the run is terminal', async (t) => {
@@ -828,7 +947,7 @@ void test('task manager fails a run on malformed turn completion and starts a ne
       };
     },
   };
-  const { database, dispatcher, outputs, sessionManager } = fixture(t, gateway);
+  const { database, dispatcher, patches, sessionManager } = fixture(t, gateway);
   const session = createSession(sessionManager, 1);
 
   dispatcher.start();
@@ -851,7 +970,13 @@ void test('task manager fails a run on malformed turn completion and starts a ne
   };
   assert.equal(firstRun.state, 'failed');
   assert.equal(firstRun.error, 'Invalid Codex payload: turn/completed');
-  assert.ok(outputs.some((output) => output.content?.includes('Invalid Codex payload')));
+  assert.ok(
+    patches.some(
+      (patch) =>
+        patch.card.header.title.content === '任务失败' &&
+        JSON.stringify(patch.card).includes('Invalid Codex payload'),
+    ),
+  );
 
   dispatcher.start();
   dispatcher.dispatch(inputEvent(session.id, 'message-2'));
@@ -955,6 +1080,7 @@ void test('task manager marks a request resolved after the runner responds', asy
     sessionId: session.id,
     runId: 1,
     requestId: 'request-1',
+    decision: 'answer',
     responderId: 'user-1',
     answer: 'accept',
   });
@@ -1015,6 +1141,7 @@ void test('task manager stores numeric request ids only at the persistence bound
     sessionId: session.id,
     runId: 1,
     requestId: 123,
+    decision: 'approve',
     responderId: 'user-1',
     answer: null,
   });

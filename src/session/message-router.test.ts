@@ -100,6 +100,11 @@ void test('first private user input creates the default session and routes the i
 
   assert.equal(routed.length, 1);
   assert.equal(routed[0]?.payload.sessionId, 1);
+  const reactions = events.filter((event) => event.eventType === EventType['lark.reaction']);
+  assert.deepEqual(
+    reactions.map((event) => event.payload),
+    [{ messageId: 'message-1', add: 'Get' }],
+  );
   const session = store.getSessionById(1);
   assert.equal(session?.projectName, 'default');
   assert.equal(session?.cwd, '/tmp/default');
@@ -243,4 +248,42 @@ void test('the answer command submits multiple mcp fields at once', async (t) =>
       sourceMessageId: 'message-2',
     },
   ]);
+});
+
+void test('a Card 2.0 form submit answers every text question at once', async (t) => {
+  const { events } = await processInputs(t, [
+    p2pInput({ messageId: 'message-1', text: 'hello' }),
+    cardActionInput(
+      {
+        action: 'task_answer',
+        sessionId: 1,
+        requestId: 'answer-1',
+        city: '上海',
+        unit: '摄氏度',
+      },
+      'card-message-2',
+    ),
+    cardActionInput(
+      { action: 'task_answer', sessionId: 1, requestId: 'answer-2' },
+      'card-message-3',
+    ),
+  ]);
+  const controls = events
+    .filter((event) => event.eventType === EventType['task.control'])
+    .map((event) => event.payload);
+  const outputs = events.filter((event) => event.eventType === EventType['lark.output']);
+
+  assert.deepEqual(controls, [
+    {
+      seq: 2,
+      sessionId: 1,
+      action: 'answer',
+      requestId: 'answer-1',
+      questionId: 'city',
+      answer: { city: '上海', unit: '摄氏度' },
+      responderId: 'open-1',
+      sourceMessageId: 'card-message-2',
+    },
+  ]);
+  assert.equal(outputs[0]?.payload.content, '无效的卡片动作：answer 不能为空');
 });

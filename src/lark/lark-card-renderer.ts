@@ -1,48 +1,67 @@
 import type { SessionSummary } from '../session/types';
+import type { ProgressEntry, ProgressModel } from '../task/progress-model';
 
-const PRIMARY = 'blue';
-const SUCCESS = 'green';
-const DANGER = 'red';
-const NEUTRAL = 'wathet';
+/** Semantic header layouts; color + optional attention tag, independent of the title. */
+type Layout = 'progress' | 'result' | 'risk' | 'blocked' | 'neutral';
+const LAYOUTS: Record<Layout, { template: string; tag?: string; tagColor?: string }> = {
+  progress: { template: 'blue' },
+  result: { template: 'green' },
+  risk: { template: 'orange', tag: '需要你', tagColor: 'red' },
+  blocked: { template: 'red', tag: '需要你', tagColor: 'red' },
+  neutral: { template: 'grey' },
+};
 
 export type Card = {
+  schema: '2.0';
   config: {
     update_multi: boolean;
-    width_mode: 'default';
-    wide_screen_mode: true;
   };
-  i18n_header: {
-    zh_cn: {
-      title: {
-        tag: 'plain_text';
-        content: string;
-      };
-      template: string;
+  header: {
+    title: {
+      tag: 'plain_text';
+      content: string;
     };
+    template: string;
+    text_tag_list?: Array<{
+      tag: 'text_tag';
+      color: string;
+      text: { tag: 'plain_text'; content: string };
+    }>;
   };
-  i18n_elements: {
-    zh_cn: object[];
+  body: {
+    direction: 'vertical';
+    elements: object[];
   };
 };
 
-function card(input: { title: string; template?: string; elements?: object[] }): Card {
+function card(input: { title: string; layout?: Layout; elements?: object[] }): Card {
+  const layout = LAYOUTS[input.layout ?? 'progress'];
   return {
+    schema: '2.0',
     config: {
       update_multi: true,
-      width_mode: 'default',
-      wide_screen_mode: true,
     },
-    i18n_header: {
-      zh_cn: {
-        title: {
-          tag: 'plain_text',
-          content: input.title,
-        },
-        template: input.template ?? PRIMARY,
+    header: {
+      title: {
+        tag: 'plain_text',
+        content: input.title,
       },
+      template: layout.template,
+      ...(layout.tag
+        ? {
+            text_tag_list: [
+              {
+                tag: 'text_tag',
+                color: layout.tagColor!,
+                text: { tag: 'plain_text', content: layout.tag },
+              },
+            ],
+          }
+        : {}),
     },
-    i18n_elements: {
-      zh_cn: input.elements ?? [],
+    body: {
+      direction: 'vertical',
+      elements: input.elements ?? [],
     },
   };
 }
@@ -58,6 +77,11 @@ export type TaskRequestView = {
   method: string;
   kind: 'approval' | 'answer';
   params: unknown;
+};
+
+export type RequestOutcome = {
+  kind: 'approved' | 'denied' | 'answered' | 'expired';
+  by?: string | null;
 };
 
 export type Icon = {
@@ -128,7 +152,6 @@ export function renderSessionList(sessions: SessionSummary[], pageNo: number, pa
 
   return card({
     title: '选择一个 Codex 会话',
-    template: PRIMARY,
     elements: [
       markdown(`找到 **${sessions.length}** 个会话，按最近活跃时间倒序展示。`),
       ...pageItems.flatMap((session) => {
@@ -165,12 +188,30 @@ export function renderSessionList(sessions: SessionSummary[], pageNo: number, pa
   });
 }
 
-export function renderTaskRequest(input: TaskRequestView): Card {
+export function renderTaskRequest(input: TaskRequestView, outcome?: RequestOutcome): Card {
   const title = requestTitle(input);
   const details = [requestDetail(input.method, input.params)].filter((detail) => detail !== null);
   const elements = [
     markdown([`Request ID: **${String(input.requestId)}**`, ...details].join('\n')),
   ];
+  if (outcome !== undefined) {
+    const verb = {
+      approved: '批准',
+      denied: '拒绝',
+      answered: '回答',
+      expired: '过期',
+    }[outcome.kind];
+    const operator =
+      outcome.by === undefined || outcome.by === null ? '' : `<at id=${outcome.by}></at> `;
+    elements.push(
+      markdown(outcome.kind === 'expired' ? '请求已过期，未处理。' : `已由 ${operator}${verb}。`),
+    );
+    return card({
+      title,
+      layout: outcome.kind === 'approved' || outcome.kind === 'answered' ? 'result' : 'neutral',
+      elements,
+    });
+  }
 
   if (input.kind === 'approval') {
     elements.push(
@@ -191,7 +232,7 @@ export function renderTaskRequest(input: TaskRequestView): Card {
     );
     return card({
       title,
-      template: DANGER,
+      layout: 'risk',
       elements,
     });
   }
@@ -199,28 +240,33 @@ export function renderTaskRequest(input: TaskRequestView): Card {
   const questions = taskQuestions(input);
   if (questions.length === 0) {
     elements.push(markdown(`回复格式：\`/answer ${String(input.requestId)} <questionId> <答案>\``));
-    return card({ title, template: SUCCESS, elements });
+    return card({ title, layout: 'risk', elements });
   }
 
-  const textQuestions: Array<{
-    id: string;
-  }> = [];
+  const formFields: object[] = [];
   for (const question of questions) {
-    elements.push(
-      markdown(
-        [
-          `Question ID: **${question.id}**`,
-          `**${question.header}**`,
-          question.question,
-          ...(question.isSecret ? ['此问题为敏感问题，答案不会回显。'] : []),
-        ].join('\n'),
-      ),
+    const prompt = markdown(
+      [
+        `Question ID: **${question.id}**`,
+        `**${question.header}**`,
+        question.question,
+        ...(question.isSecret ? ['此问题为敏感问题，答案不会回显。'] : []),
+      ].join('\n'),
     );
     if (question.options === null || question.options.length === 0) {
-      textQuestions.push(question);
+      formFields.push(prompt, {
+        tag: 'input',
+        name: question.id,
+        input_type: 'multiline_text',
+        width: 'fill',
+        required: true,
+        max_length: 1000,
+        placeholder: { tag: 'plain_text', content: '请输入回答' },
+      });
       continue;
     }
     elements.push(
+      prompt,
       markdown(
         question.options.map((option) => `- **${option.label}**：${option.description}`).join('\n'),
       ),
@@ -239,11 +285,34 @@ export function renderTaskRequest(input: TaskRequestView): Card {
       ),
     );
   }
-  if (textQuestions.length > 0) {
-    const fields = textQuestions.map((question) => `${question.id}=<值>`).join(' ');
-    elements.push(markdown(`回复格式：\`/answer ${String(input.requestId)} ${fields}\``));
+  if (formFields.length > 0) {
+    formFields.push({
+      tag: 'button',
+      name: `submit-${String(input.requestId)}`,
+      type: 'primary',
+      form_action_type: 'submit',
+      text: { tag: 'plain_text', content: '提交回答' },
+      behaviors: [
+        {
+          type: 'callback',
+          value: {
+            action: 'task_answer',
+            sessionId: input.sessionId,
+            requestId: input.requestId,
+          },
+        },
+      ],
+    });
+    elements.push(
+      { tag: 'form', name: `answer-${String(input.requestId)}`, elements: formFields },
+      {
+        tag: 'markdown',
+        content: `也可回复：\`/answer ${String(input.requestId)} <questionId>=<答案>\``,
+        text_size: 'notation',
+      },
+    );
   }
-  return card({ title, template: SUCCESS, elements });
+  return card({ title, layout: 'risk', elements });
 }
 
 function requestTitle(input: TaskRequestView): string {
@@ -259,16 +328,104 @@ function requestTitle(input: TaskRequestView): string {
   return 'Codex 审批请求';
 }
 
-export function renderTaskNotification(input: {
-  method: string;
-  title: string;
-  body: string;
-}): Card {
+const NARRATION_PREVIEW_CHARS = 600;
+
+/**
+ * One card per turn: status line, the model's latest narration (full answer once
+ * terminal), the error, then every step collapsed into a process panel.
+ */
+export function renderTaskProgress(model: ProgressModel, now = Date.now()): Card {
+  const title = {
+    running: '任务进行中',
+    completed: '任务完成',
+    failed: '任务失败',
+    stopped: '任务已停止',
+  }[model.state];
+  const layout = {
+    running: 'progress',
+    completed: 'result',
+    failed: 'blocked',
+    stopped: 'neutral',
+  }[model.state] as Layout;
+  const seconds = (((model.endedAt ?? now) - model.startedAt) / 1000).toFixed(1);
+  const status = {
+    running: '💭 **进行中**',
+    completed: '✅ **已完成**',
+    failed: '❌ **执行失败**',
+    stopped: '⏹ **已停止**',
+  }[model.state];
+  const answerIndex = model.entries.map((entry) => entry.kind).lastIndexOf('message');
+  const answer = answerIndex >= 0 ? model.entries[answerIndex] : undefined;
+  const narration = answer?.kind === 'message' ? answer : undefined;
+  const toolCount = model.entries.filter((entry) => entry.kind === 'tool').length;
+  const elements: object[] = [markdown(`${status} · ${seconds}s`)];
+  if (narration !== undefined) {
+    elements.push(
+      markdown(
+        model.state === 'running' ? clip(narration.text, NARRATION_PREVIEW_CHARS) : narration.text,
+      ),
+    );
+  } else if (model.state === 'running') {
+    elements.push(markdown('<font color="grey">等待 Codex 输出…</font>'));
+  }
+  if (model.state === 'failed' && model.error !== null) {
+    elements.push(markdown(`⚠️ **错误**：${model.error}`));
+  }
+  // The answer is already shown above; keep only earlier narration in the process panel.
+  const processEntries = model.entries.filter((_, index) => index !== answerIndex);
+  if (processEntries.length > 0) {
+    elements.push(processPanel(processEntries, toolCount));
+  }
   return card({
-    title: input.title,
-    template: NEUTRAL,
-    elements: [markdown(input.body.length > 0 ? input.body : '暂无可展示正文')],
+    title,
+    layout,
+    elements,
   });
+}
+
+function processPanel(entries: ProgressEntry[], toolCount: number): object {
+  const label = toolCount > 0 ? `📋 执行过程（${toolCount} 次工具调用）` : '📋 执行过程';
+  return {
+    tag: 'collapsible_panel',
+    expanded: false,
+    background_color: 'grey-50',
+    border: { color: 'grey-50', corner_radius: '8px' },
+    header: {
+      title: { tag: 'plain_text', content: label },
+      background_color: 'grey-50',
+      padding: '10px 12px 10px 12px',
+    },
+    elements: [
+      {
+        tag: 'markdown',
+        text_size: 'notation',
+        content: entries.map(processLine).join('\n'),
+      },
+    ],
+  };
+}
+
+function processLine(entry: ProgressEntry): string {
+  switch (entry.kind) {
+    case 'message':
+      return `💬 ${clip(entry.text, 300)}`;
+    case 'reasoning':
+      return entry.text.length > 0 ? `💭 ${clip(entry.text, 300)}` : '💭 （思考）';
+    case 'tool':
+      return [`🔧 ${entry.label}${entry.status ? ` · ${entry.status}` : ''}`, entry.detail]
+        .filter((part) => part !== null)
+        .join('\n');
+    case 'fileChange':
+      return `📝 变更文件：${entry.paths.join(', ') || '-'}${entry.status ? ` · ${entry.status}` : ''}`;
+    case 'plan':
+      return `📋 计划更新\n${entry.text}`;
+    case 'notice':
+      return `${entry.level === 'error' ? '⚠️' : 'ℹ️'} ${entry.text}`;
+  }
+}
+
+function clip(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
 function requestDetail(method: string, params: unknown): string | null {

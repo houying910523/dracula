@@ -1,7 +1,5 @@
 import type { ReplyTarget } from '../lark/types';
 
-export type { ReplyTarget } from '../lark/types';
-
 export type Session = {
   id: number;
   name: string;

@@ -73,6 +73,17 @@ function fakeClient() {
             return {};
           },
         },
+        messageReaction: {
+          async create(payload: unknown) {
+            calls.push({ method: 'reaction.create', payload });
+            const message = (payload as { path: { message_id: string } }).path;
+            return { code: 0, data: { reaction_id: `reaction-${message.message_id}` } };
+          },
+          async delete(payload: unknown) {
+            calls.push({ method: 'reaction.delete', payload });
+            return { code: 0 };
+          },
+        },
       },
     },
   };
@@ -307,6 +318,125 @@ void test('onOutputEvent renders reply content and sends it to the reply target'
   };
   assert.equal(call.method, 'create');
   assert.equal(call.payload.data.receive_id, 'chat-1');
-  assert.equal(JSON.parse(call.payload.data.content).i18n_elements.zh_cn[0].content, 'hello');
+  const sent = JSON.parse(call.payload.data.content);
+  assert.equal(sent.schema, '2.0');
+  assert.equal(sent.body.elements[0].content, 'hello');
   assert.match(call.payload.data.uuid, /^[0-9a-f-]{36}$/);
+});
+
+void test('reaction events add and remove reactions by emoji type', async (t) => {
+  const { store } = fixture(t);
+  const sdk = fakeClient();
+  const transport = new LarkTransport(config, store, { dispatch: () => 1 } as never, renderer, {
+    client: sdk.client,
+    wsClient: { start: async () => {}, close: () => {} },
+  });
+
+  await transport.onReactionEvent({
+    eventType: EventType['lark.reaction'],
+    payload: { messageId: 'message-1', add: 'Get' },
+  });
+  await transport.onReactionEvent({
+    eventType: EventType['lark.reaction'],
+    payload: { messageId: 'message-1', remove: 'Get', add: 'Typing' },
+  });
+  await transport.onReactionEvent({
+    eventType: EventType['lark.reaction'],
+    payload: { messageId: 'message-1', remove: 'Get' },
+  });
+
+  assert.deepEqual(
+    sdk.calls.map((call) => (call as { method: string }).method),
+    ['reaction.create', 'reaction.delete', 'reaction.create'],
+  );
+  assert.deepEqual(
+    sdk.calls.map((call) => (call as { payload: unknown }).payload),
+    [
+      {
+        path: { message_id: 'message-1' },
+        data: { reaction_type: { emoji_type: 'Get' } },
+      },
+      { path: { message_id: 'message-1', reaction_id: 'reaction-message-1' } },
+      {
+        path: { message_id: 'message-1' },
+        data: { reaction_type: { emoji_type: 'Typing' } },
+      },
+    ],
+  );
+});
+
+void test('keyed cards are sent once and later patched in place', async (t) => {
+  const { store } = fixture(t);
+  const sdk = fakeClient();
+  const transport = new LarkTransport(config, store, { dispatch: () => 1 } as never, renderer, {
+    client: sdk.client,
+    wsClient: { start: async () => {}, close: () => {} },
+  });
+  const replyTarget = { kind: 'p2p', chatId: 'chat-1' } as const;
+  const card = renderer.renderTaskProgress(
+    {
+      state: 'running',
+      startedAt: 0,
+      endedAt: null,
+      entries: [{ kind: 'message', text: 'hello' }],
+      error: null,
+    },
+    0,
+  );
+
+  await transport.onOutputEvent({
+    eventType: EventType['task.output'],
+    payload: { replyTarget, title: 'Dracula', card, cardKey: 'progress:1' },
+  });
+  await transport.onCardPatchEvent({
+    eventType: EventType['lark.card.patch'],
+    payload: { cardKey: 'progress:1', card: { ...card, header: { ...card.header } } },
+  });
+  await transport.onCardPatchEvent({
+    eventType: EventType['lark.card.patch'],
+    payload: { cardKey: 'unknown', card },
+  });
+
+  assert.deepEqual(
+    sdk.calls.map((call) => (call as { method: string }).method),
+    ['create', 'patch'],
+  );
+  assert.deepEqual((sdk.calls[1] as { payload: unknown }).payload, {
+    path: { message_id: 'sent-message-1' },
+    data: { content: JSON.stringify({ ...card, header: { ...card.header } }) },
+  });
+});
+
+void test('card action merges Card 2.0 form values into the action value', async (t) => {
+  const { store } = fixture(t);
+  const dispatched: XEvent[] = [];
+  const sdk = fakeClient();
+  const transport = new LarkTransport(
+    config,
+    store,
+    {
+      dispatch: (input: XEvent) => (dispatched.push(input), dispatched.length),
+      handle: () => () => {},
+    } as never,
+    renderer,
+    { client: sdk.client, wsClient: { start: async () => {}, close: () => {} } },
+  );
+
+  await transport.acceptCardAction({
+    messageId: 'card-message-1',
+    chatId: 'chat-1',
+    operator: { openId: 'sender-open-id' },
+    action: {
+      value: { action: 'task_answer', sessionId: 7, requestId: 42 },
+      form_value: { city: '北京', unit: 'celsius' },
+    },
+  } as unknown as CardActionEvent);
+
+  assert.deepEqual(dispatched[0]?.payload.actionValue, {
+    action: 'task_answer',
+    sessionId: 7,
+    requestId: 42,
+    city: '北京',
+    unit: 'celsius',
+  });
 });

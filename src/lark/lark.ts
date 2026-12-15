@@ -3,7 +3,7 @@ import type { CardActionEvent } from '@larksuiteoapi/node-sdk';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import type { Config } from '../config';
 import type { EventDispatcher } from '../event/event-dispatcher';
-import { EventType, type XEvent } from '../event/types';
+import { EventType, type CardPatchEvent, type ReactionEvent, type XEvent } from '../event/types';
 import type { Store } from '../store/store';
 import type * as LarkCardRenderer from './lark-card-renderer';
 import type { Card } from './lark-card-renderer';
@@ -24,6 +24,8 @@ export class LarkTransport {
   private readonly client: LarkClient;
   private readonly wsClient: LarkWsClient;
   private botOpenId?: string;
+  private readonly reactions = new Map<string, string>();
+  private readonly cardMessageIds = new Map<string, string>();
 
   constructor(
     config: Config,
@@ -67,10 +69,38 @@ export class LarkTransport {
 
     this.dispatcher.handle(EventType['lark.output'], (event) => this.onOutputEvent(event));
     this.dispatcher.handle(EventType['task.output'], (event) => this.onOutputEvent(event));
+    this.dispatcher.handle(EventType['lark.reaction'], (event) => this.onReactionEvent(event));
+    this.dispatcher.handle(EventType['lark.card.patch'], (event) => this.onCardPatchEvent(event));
   }
 
   async stop(): Promise<void> {
     this.wsClient.close({ force: true });
+  }
+
+  async onReactionEvent(event: XEvent): Promise<void> {
+    const { messageId, add, remove } = event.payload as ReactionEvent;
+    if (remove !== undefined) {
+      const key = `${messageId}:${remove}`;
+      const reactionId = this.reactions.get(key);
+      if (reactionId !== undefined) {
+        await this.client.im.messageReaction.delete({
+          path: { message_id: messageId, reaction_id: reactionId },
+        });
+        this.reactions.delete(key);
+      }
+    }
+    if (add !== undefined) {
+      const response = await this.client.im.messageReaction.create({
+        path: { message_id: messageId },
+        data: { reaction_type: { emoji_type: add } },
+      });
+      const reactionId = response.data?.reaction_id;
+      if (reactionId === undefined) {
+        this.logger.warn({ messageId, add, code: response.code }, 'add reaction failed');
+        return;
+      }
+      this.reactions.set(`${messageId}:${add}`, reactionId);
+    }
   }
 
   async onOutputEvent(event: XEvent): Promise<void> {
@@ -83,8 +113,22 @@ export class LarkTransport {
       cards.push(payload.card);
     }
     for (const card of cards) {
-      await this.send(payload.replyTarget, card, randomUUID());
+      const sent = await this.send(payload.replyTarget, card, randomUUID());
+      if (payload.cardKey !== undefined && card === payload.card) {
+        this.cardMessageIds.set(payload.cardKey, sent.messageId);
+      }
     }
+  }
+
+  async onCardPatchEvent(event: XEvent): Promise<void> {
+    const { cardKey, card } = event.payload as CardPatchEvent;
+    const messageId = this.cardMessageIds.get(cardKey);
+    if (messageId === undefined) {
+      // After a restart the sent card is unknown; the next turn sends a fresh card.
+      this.logger.warn({ cardKey }, 'card patch target unknown, patch dropped');
+      return;
+    }
+    await this.patch(messageId, card as Card);
   }
 
   async send(target: ReplyTarget, card: Card, uuid: string): Promise<SentMessage> {
@@ -122,6 +166,8 @@ export class LarkTransport {
       this.logger.warn({ messageId: action.messageId }, 'invalid card action value');
       return;
     }
+    // Card 2.0 form submit carries inputs in form_value, keyed by input name.
+    const formValue = cardActionValue((action.action as { form_value?: unknown }).form_value);
     const input: LarkInput = {
       tenantKey: '',
       messageId: `${action.messageId}`,
@@ -130,7 +176,7 @@ export class LarkTransport {
       chatType: 'card_action',
       messageType: 'text',
       text: '',
-      actionValue,
+      actionValue: formValue ? { ...actionValue, ...formValue } : actionValue,
       mentionedBot: false,
       receivedAt: Date.now(),
     };

@@ -31,6 +31,8 @@ export type OutboxEvent = {
   title: string;
   content?: string;
   card?: Card;
+  /** Stable key of a card that is patched in place later via lark.card.patch. */
+  cardKey?: string;
 };
 
 export type SentMessage = {
@@ -66,6 +68,15 @@ export type LarkClient = {
         };
       }): Promise<{ data?: { message_id?: string; thread_id?: string } }>;
       patch(payload: { path: { message_id: string }; data: { content: string } }): Promise<unknown>;
+    };
+    messageReaction: {
+      create(payload: {
+        path: { message_id: string };
+        data: { reaction_type: { emoji_type: string } };
+      }): Promise<{ code?: number; data?: { reaction_id?: string } }>;
+      delete(payload: {
+        path: { message_id: string; reaction_id: string };
+      }): Promise<{ code?: number }>;
     };
   };
 };

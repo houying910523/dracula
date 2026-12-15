@@ -13,7 +13,20 @@ export enum EventType {
   'task.output',
 
   'lark.output',
+  'lark.reaction',
+  'lark.card.patch',
 }
+
+export type ReactionEvent = {
+  messageId: string;
+  add?: string;
+  remove?: string;
+};
+
+export type CardPatchEvent = {
+  cardKey: string;
+  card: unknown;
+};
 
 export type XEvent = {
   eventType: EventType;
